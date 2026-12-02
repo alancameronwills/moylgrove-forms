@@ -10,6 +10,7 @@ const MYSQL = process.env.MG_MYSQL || 'C:/Users/alan/UniServerZ/core/mysql/bin/m
 const DB = { user: process.env.MG_DB_USER || 'root', pass: process.env.MG_DB_PASS || 'root', name: process.env.MG_DB_NAME || 'wordpress' };
 const PREFIX = process.env.MG_DB_PREFIX || 'wp_';
 const MAIL_LOG = path.join(__dirname, '.mail-log.jsonl');
+const PAYPAL_STATE = path.join(__dirname, '.paypal-mock.json');
 
 /** Run SQL with the mysql command-line client; returns the tab-separated rows (no escaping, no headers). */
 function sql(query: string): string {
@@ -45,6 +46,7 @@ export function wp(cmd: string, ...args: (string | number)[]): any {
       sql(`DELETE FROM ${table()} WHERE name LIKE 'mg-test-%';
            DELETE FROM ${PREFIX}options WHERE option_name LIKE '\_transient\_moylgrove\_%' OR option_name LIKE '\_transient\_timeout\_moylgrove\_%' OR option_name LIKE 'seatCount\_mg-test-%'`);
       fs.rmSync(MAIL_LOG, { force: true });
+      fs.rmSync(PAYPAL_STATE, { force: true });
       return true;
     case 'bookings':
       return sql(`SELECT id, text FROM ${table()} WHERE name = '${String(args[0]).replace(/[^a-z0-9-]/gi, '')}' ORDER BY id`)
@@ -59,6 +61,9 @@ export function wp(cmd: string, ...args: (string | number)[]): any {
         });
     case 'setpaid':
       updateText(Number(args[0]), (d) => { d.paid = Number(args[1]).toFixed(2); });
+      return true;
+    case 'setname':
+      sql(`UPDATE ${table()} SET name = '${String(args[1]).replace(/[^a-z0-9-]/gi, '')}' WHERE id = ${Number(args[0])}`);
       return true;
     case 'delfield':
       updateText(Number(args[0]), (d) => { delete d[String(args[1])]; });
@@ -141,4 +146,15 @@ export async function login(page: Page, role: Role) {
   await page.fill('#user_pass', u.pass);
   await page.click('#wp-submit');
   await page.waitForURL(/wp-admin|\/$/);
+}
+
+/** The mocked PayPal (see paypal-mock-mu.php): its orders and the calls made to it. */
+export function mockPayPal(): { orders: Record<string, { status: string; custom_id: string; amount: string }>; calls: string[] } {
+  return fs.existsSync(PAYPAL_STATE) ? JSON.parse(fs.readFileSync(PAYPAL_STATE, 'utf8')) : { orders: {}, calls: [] };
+}
+/** Change a mocked order, e.g. {status: 'APPROVED'} as when the customer finishes the bank's verification. */
+export function mockOrder(id: string, change: Partial<{ status: string; custom_id: string }>) {
+  const s = mockPayPal();
+  Object.assign(s.orders[id], change);
+  fs.writeFileSync(PAYPAL_STATE, JSON.stringify(s));
 }

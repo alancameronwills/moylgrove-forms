@@ -30,4 +30,5 @@ How it works:
 | `escaping.spec.ts` | stored/reflected XSS: form values, menu data, `?id=`, cookie, bookings table |
 | `access.spec.ts` | who may delete, refund and export CSV; nonces |
 | `keys.spec.ts` | booking keys: id alone refused, key in links, PayPal endpoints, old bookings, editors |
+| `payment-recovery.spec.ts` | payment approved at PayPal but not seen by the page: reconciled on page view and by cron, never credited twice (PayPal mocked) |
 | `ui.spec.ts` | number-key rules, replacing a lone 0, menu and total in the browser |

@@ -1024,6 +1024,7 @@ function setMenu() {
 							});
 						}
 					}).render('#paypal-button-container');
+					jQuery('#paypal-button-container').after('<p class="moylgrove-paypal-note" style="font-size:0.85rem">If your bank asks you to verify your card, complete that, then come back to this page (or reload it later). We will register your payment automatically and email you.</p>');
 				}
 				<?php endif; ?>
 			  });

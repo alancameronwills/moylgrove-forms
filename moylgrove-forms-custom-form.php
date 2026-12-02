@@ -54,7 +54,10 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
   );
   $template = $contentparts[0];
   $email_template = $contentparts[1] ?? '';
-  $current_post = get_queried_object();
+  // Normally the page being viewed. WP-Cron has no page: moylgrove_send_payment_confirmation names
+  // the booking's page and booking here, so the page's own shortcode (with its email template) can run.
+  $renderFor = $GLOBALS['moylgrove_render_for'] ?? null;
+  $current_post = $renderFor ? $renderFor['post'] : get_queried_object();
 
   // Shortcode attributes:
   $attributes = array_change_key_case((array) $attributes, CASE_LOWER);
@@ -62,8 +65,8 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
     shortcode_atts(
       [
         'name' => $current_post->post_name ?? "test form", // name of form & template
-        'id' => $_GET['id'] ?? ($_COOKIE['id'] ?? null),
-        'key' => $_GET['key'] ?? ($_COOKIE['key'] ?? ''),
+        'id' => $renderFor ? $renderFor['id'] : ($_GET['id'] ?? ($_COOKIE['id'] ?? null)),
+        'key' => $renderFor ? $renderFor['key'] : ($_GET['key'] ?? ($_COOKIE['key'] ?? '')),
         'seats' => "adults kids", // numeric columns - both zero implies cancellation
         'prices' => "", // e.g. "adults 10 kids 0"
         'submit' => "Book and pay", // button label
@@ -130,6 +133,12 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
     } else {
       $data['key'] = moylgrove_new_booking_key();
     }
+    // Internal payment bookkeeping isn't on the form: carry it over
+    foreach (['pending_orders', 'paid_orders', 'confirm_due'] as $internal) {
+      if (!empty($previous[$internal])) {
+        $data[$internal] = $previous[$internal];
+      }
+    }
     $data['paid'] = number_format(is_numeric($previousPaid) ? (float) $previousPaid : 0, 2, '.', '');
 
     // Never report a booking as made unless it really was saved. The column is 64KB TEXT,
@@ -152,6 +161,12 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
       error_log("moylgrove-forms: booking not saved ($why)");
       return moylgrove_rejected_form(["booking could not be saved ($why)"], $current_post, $template, $name, $seats, $submit, $full, $prices);
     }
+  }
+
+  // A payment may have been approved at PayPal (e.g. after the bank's verification step) without
+  // this page's script ever hearing of it: settle any order still pending before showing the booking.
+  if (isset($id) && $existing) {
+    moylgrove_reconcile_booking($id);
   }
 
   //echo "==GET==$name==$id==";

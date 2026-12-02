@@ -6,6 +6,7 @@
 ///   php helper.php bookings <event>
 ///   php helper.php setpaid <id> <amount>
 ///   php helper.php setfield <id> <key> <value>
+///   php helper.php cron <id> | cronscheduled <id>
 ///   php helper.php mails
 ///
 /// Everything it creates is named "mg-test-..." / "mgtest_..." and removed by teardown.
@@ -23,6 +24,8 @@ global $wpdb;
 $table = $wpdb->prefix . 'moylgrove_forms';
 $mailLog = __DIR__ . '/.mail-log.jsonl';
 $muPlugin = WPMU_PLUGIN_DIR . '/mg-test-mail-capture.php';
+$muPayPal = WPMU_PLUGIN_DIR . '/mg-test-paypal-mock.php';
+$paypalState = __DIR__ . '/.paypal-mock.json';
 $pages = ['paid', 'free', 'noemail', 'notemplate', 'table'];
 $users = ['editor' => 'editor', 'subscriber' => 'subscriber'];
 
@@ -39,6 +42,8 @@ function clear_rows()
   $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '\\_transient\\_moylgrove\\_%' OR option_name LIKE '\\_transient\\_timeout\\_moylgrove\\_%' OR option_name LIKE 'seatCount\\_mg-test-%'");
   wp_cache_flush();
   @unlink($mailLog);
+  @unlink($GLOBALS['paypalState']);
+  wp_clear_scheduled_hook('moylgrove_check_payment');
 }
 
 $cmd = $argv[1] ?? '';
@@ -82,6 +87,7 @@ switch ($cmd) {
       . "add_filter('pre_wp_mail', function (\$r, \$a) {\n"
       . "  file_put_contents(" . var_export($mailLog, true) . ", json_encode(['to' => \$a['to'], 'subject' => \$a['subject'], 'message' => \$a['message'], 'headers' => \$a['headers']], JSON_INVALID_UTF8_SUBSTITUTE) .\"\\n\", FILE_APPEND);\n"
       . "  return true;\n}, 10, 2);\n");
+    file_put_contents($muPayPal, str_replace('__STATE__', var_export($paypalState, true), file_get_contents(__DIR__ . '/paypal-mock-mu.php')));
     clear_rows();
     out($result);
     break;
@@ -101,6 +107,7 @@ switch ($cmd) {
       }
     }
     @unlink($muPlugin);
+    @unlink($muPayPal);
     @rmdir(WPMU_PLUGIN_DIR); // only succeeds if we created it and it's empty
     out(true);
     break;
@@ -134,6 +141,16 @@ switch ($cmd) {
     // moylgrove_order_is_for_booking / moylgrove_captured_amount on an order given as JSON
     $order = json_decode($argv[2], true);
     out(['for' => moylgrove_order_is_for_booking($order, $argv[3]), 'amount' => moylgrove_captured_amount($order, $argv[3])]);
+    break;
+
+  case 'cron':
+    // What WP-Cron would do for booking <id>: the scheduled payment check
+    moylgrove_check_payment((int) $argv[2]);
+    out(true);
+    break;
+
+  case 'cronscheduled':
+    out((bool) wp_next_scheduled('moylgrove_check_payment', [(int) $argv[2]]));
     break;
 
   case 'mails':

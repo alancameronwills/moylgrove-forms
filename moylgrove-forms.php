@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Moylgrove Forms
  * Description: Take details of event bookings
- * Version: 1.2.10
+ * Version: 1.2.11
  * Author: Alan Cameron Wills
  * Licence: GPLv2
  */
@@ -13,7 +13,7 @@
 // https://developer.wordpress.org/reference/classes/wpdb/
 
 global $moylgrove_forms_version;
-$moylgrove_forms_version = '1.2.10';
+$moylgrove_forms_version = '1.2.11';
 
 
 	const MG_BOOK_STATUS = 1;
@@ -159,6 +159,7 @@ function moylgrove_create_paypal_order(WP_REST_Request $request) {
 	if (empty($body['id'])) {
 		return new WP_Error('paypal_error', 'Failed to create PayPal order', ['status' => 500]);
 	}
+	moylgrove_remember_order($id, $body['id']);
 	return rest_ensure_response(['id' => $body['id']]);
 }
 
@@ -192,9 +193,240 @@ function moylgrove_captured_amount($order, $id) {
 	return round($amount, 2);
 }
 
+/// The booking's PayPal order lists are stored in its JSON as "ORDERID@unixtime,ORDERID@unixtime"
+/// (strings, so the CSV and table treat them like any other field): `pending_orders` are orders
+/// created for it and not yet settled; `paid_orders` are those already credited, so an order can
+/// never be credited twice.
+function moylgrove_order_list($s) {
+	$list = [];
+	foreach (explode(',', (string)$s) as $part) {
+		$bits  = explode('@', $part, 2);
+		$order = preg_replace('/[^A-Za-z0-9]/', '', $bits[0]);
+		if ($order !== '') $list[$order] = (int)($bits[1] ?? 0);
+	}
+	return $list;
+}
+function moylgrove_order_list_string($list) {
+	$out = [];
+	foreach ($list as $order => $time) $out[] = "$order@$time";
+	return implode(',', $out);
+}
+
+/// How long an order can stay worth checking: PayPal voids unapproved or uncaptured orders after about 3 hours.
+const MG_ORDER_LIFETIME = 4 * HOUR_IN_SECONDS;
+
+/// Change a booking's JSON, with the caller holding the booking's payment lock (or not needing it).
+function moylgrove_update_booking($id, $change) {
+	global $wpdb;
+	$table = $wpdb->prefix . 'moylgrove_forms';
+	$row   = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
+	if (!$row) return false;
+	$data = json_decode($row->text, true);
+	if (!is_array($data)) return false;
+	$change($data);
+	$text = json_encode($data);
+	if ($text === false || strlen($text) >= 60000) return false;
+	return $wpdb->replace($table, [
+		'id'   => $id,
+		'time' => current_time('mysql'),
+		'name' => $row->name,
+		'text' => $text,
+	]) !== false;
+}
+
+/// Run $work holding a MySQL lock for this booking, so two requests (the customer's tab, a
+/// second tab, a cron check) can't both credit the same payment.
+function moylgrove_with_payment_lock($id, $work) {
+	global $wpdb;
+	$name = 'moylgrove_pay_' . $wpdb->prefix . $id;
+	$got  = $wpdb->get_var($wpdb->prepare("SELECT GET_LOCK(%s, 20)", $name));
+	try {
+		return $work();
+	} finally {
+		if ($got) $wpdb->query($wpdb->prepare("SELECT RELEASE_LOCK(%s)", $name));
+	}
+}
+
+/// create-order calls this: note the order against the booking and have WP-Cron look at it
+/// later, in case the customer never returns to this page after the bank's verification step.
+function moylgrove_remember_order($id, $order_id) {
+	moylgrove_with_payment_lock($id, function () use ($id, $order_id) {
+		moylgrove_update_booking($id, function (&$data) use ($order_id) {
+			$list = moylgrove_order_list($data['pending_orders'] ?? '');
+			$list[preg_replace('/[^A-Za-z0-9]/', '', $order_id)] = time();
+			$data['pending_orders'] = moylgrove_order_list_string(array_slice($list, -5, 5, true));
+		});
+	});
+	foreach ([3, 15, 45, 120] as $minutes) {
+		wp_schedule_single_event(time() + $minutes * MINUTE_IN_SECONDS, 'moylgrove_check_payment', [$id]);
+	}
+}
+
+/// Bring a PayPal order for booking $id up to date, whatever the browser did or didn't do:
+/// an approved order is captured, an already captured one is credited, and either way only once.
+/// $notify: no page view is about to send the confirmation (we're in cron), so email a plain one here.
+/// Returns 'credited', 'already', 'waiting' (not approved yet), 'dead' (voided or expired),
+/// 'wrong_order', 'failed' or 'error'.
+function moylgrove_settle_order($id, $order_id, $notify = false) {
+	return moylgrove_with_payment_lock($id, function () use ($id, $order_id, $notify) {
+		global $wpdb;
+		$table = $wpdb->prefix . 'moylgrove_forms';
+		$row   = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
+		$data  = $row ? json_decode($row->text, true) : null;
+		if (!is_array($data)) return 'error';
+		if (isset(moylgrove_order_list($data['paid_orders'] ?? '')[$order_id])) return 'already';
+
+		$forget = function ($result) use ($id, $order_id) {
+			moylgrove_update_booking($id, function (&$d) use ($order_id) {
+				$list = moylgrove_order_list($d['pending_orders'] ?? '');
+				unset($list[$order_id]);
+				$d['pending_orders'] = moylgrove_order_list_string($list);
+			});
+			return $result;
+		};
+
+		$token = moylgrove_get_paypal_token();
+		if (is_wp_error($token)) return 'error';
+		$base_url = moylgrove_paypal_base_url();
+
+		// Look at the order before taking the money: it must be this booking's, not someone else's
+		$fetched = wp_remote_get("$base_url/v2/checkout/orders/" . rawurlencode($order_id), [
+			'headers' => ['Authorization' => "Bearer $token"],
+		]);
+		if (is_wp_error($fetched)) return 'error';
+		$order = json_decode(wp_remote_retrieve_body($fetched), true);
+		if (!moylgrove_order_is_for_booking($order, $id)) {
+			error_log("moylgrove-forms: PayPal order $order_id is not for booking $id: " . substr(wp_remote_retrieve_body($fetched), 0, 1500));
+			return $forget('wrong_order');
+		}
+
+		$status = $order['status'] ?? '';
+		if ($status === 'APPROVED') {
+			$response = wp_remote_post("$base_url/v2/checkout/orders/" . rawurlencode($order_id) . "/capture", [
+				'headers' => [
+					'Content-Type'      => 'application/json',
+					'Authorization'     => "Bearer $token",
+					'PayPal-Request-Id' => "moylgrove-$order_id", // capturing twice is harmless
+				],
+				'body' => '{}',
+			]);
+			if (is_wp_error($response)) return 'error';
+			$order = json_decode(wp_remote_retrieve_body($response), true);
+			if (($order['status'] ?? '') !== 'COMPLETED') {
+				error_log("moylgrove-forms: PayPal capture of order $order_id for booking $id failed: " . substr(wp_remote_retrieve_body($response), 0, 1500));
+				return 'failed';
+			}
+		} elseif ($status !== 'COMPLETED') {
+			return in_array($status, ['VOIDED'], true) ? $forget('dead') : 'waiting';
+		}
+
+		$amount = moylgrove_captured_amount($order, $id);
+		if ($amount <= 0) {
+			error_log("moylgrove-forms: PayPal order $order_id for booking $id captured nothing creditable: " . substr(json_encode($order), 0, 1500));
+			return 'failed';
+		}
+
+		moylgrove_update_booking($id, function (&$d) use ($order_id, $amount) {
+			$d['paid'] = number_format(round($amount + (float)($d['paid'] ?? 0), 2), 2, '.', '');
+			// The form shortcode, which has the email template, sends the confirmation when it
+			// sees this flag (and clears it): on the page reload, or for cron see below.
+			$d['confirm_due'] = '1';
+			$pending = moylgrove_order_list($d['pending_orders'] ?? '');
+			unset($pending[$order_id]);
+			$d['pending_orders'] = moylgrove_order_list_string($pending);
+			$paid = moylgrove_order_list($d['paid_orders'] ?? '');
+			$paid[$order_id] = time();
+			$d['paid_orders'] = moylgrove_order_list_string($paid);
+		});
+
+		// Cancel the pending "please pay" delayed email
+		wp_clear_scheduled_hook('moylgrove_delayed_email', [$id]);
+		delete_transient("moylgrove_pending_email_$id");
+
+		if ($notify) moylgrove_send_payment_confirmation($id, $amount);
+		return 'credited';
+	});
+}
+
+/// Settle every order still pending for the booking. Called when its page is viewed and by cron.
+/// Returns true if a payment was credited.
+function moylgrove_reconcile_booking($id, $notify = false) {
+	global $wpdb;
+	$table = $wpdb->prefix . 'moylgrove_forms';
+	$row   = $wpdb->get_row($wpdb->prepare("SELECT text FROM $table WHERE id = %d", $id));
+	$data  = $row ? json_decode($row->text, true) : null;
+	if (!is_array($data) || empty($data['pending_orders'])) return false;
+
+	$credited = false;
+	foreach (moylgrove_order_list($data['pending_orders']) as $order_id => $created) {
+		if (time() - $created > MG_ORDER_LIFETIME) {
+			moylgrove_with_payment_lock($id, function () use ($id, $order_id) {
+				moylgrove_update_booking($id, function (&$d) use ($order_id) {
+					$list = moylgrove_order_list($d['pending_orders'] ?? '');
+					unset($list[$order_id]);
+					$d['pending_orders'] = moylgrove_order_list_string($list);
+				});
+			});
+			continue;
+		}
+		if (moylgrove_settle_order($id, $order_id, $notify) === 'credited') $credited = true;
+	}
+	return $credited;
+}
+
+/// Nobody is looking at the booking's page (we're in cron), so send the confirmation ourselves:
+/// the booking's row names its page, and the page's shortcode holds the email template. Render the
+/// page content for this booking; the shortcode sees `confirm_due` and sends the usual email.
+/// If that can't be done (page gone, or the form isn't in the post content), send a plain note.
+function moylgrove_send_payment_confirmation($id, $amount) {
+	global $wpdb;
+	$table = $wpdb->prefix . 'moylgrove_forms';
+	$row   = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
+	$data  = $row ? json_decode($row->text, true) : null;
+	if (!is_array($data)) return;
+	$page = get_page_by_path($row->name, OBJECT, ['page', 'post']);
+	if ($page) {
+		$GLOBALS['moylgrove_render_for'] = ['post' => $page, 'id' => $id, 'key' => moylgrove_clean_key($data['key'] ?? '')];
+		try {
+			ob_start();
+			apply_filters('the_content', $page->post_content);
+			ob_end_clean();
+		} finally {
+			unset($GLOBALS['moylgrove_render_for']);
+		}
+		$row  = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
+		$data = $row ? json_decode($row->text, true) : null;
+		if (!is_array($data) || empty($data['confirm_due'])) return; // the shortcode sent it
+	}
+	moylgrove_update_booking($id, function (&$d) { unset($d['confirm_due']); });
+	moylgrove_send_payment_received($id, $row, $data, $amount);
+}
+
+/// A plain "payment received" email: the fallback when the page's email template isn't available.
+function moylgrove_send_payment_received($id, $row, $data, $amount) {
+	$customer = (isset($data['email']) && is_string($data['email']) && is_email($data['email'])) ? $data['email'] : '';
+	$page  = get_page_by_path($row->name);
+	$title = $page ? html_entity_decode(get_the_title($page)) : $row->name;
+	$link  = $page ? moylgrove_booking_link(get_permalink($page), $id, $data) : '';
+	$message = '';
+	if ($customer === '') {
+		$message = "(The booking has no valid customer email, so this wasn't sent to them.)\n\n";
+	}
+	$message .= "Thank you! We have received your payment of £" . number_format($amount, 2) . " for '$title' (booking $id).\n";
+	if ($link !== '') $message .= "\nYou can see or adjust your booking here: $link\n";
+	$message .= "\nMoylgrove Old School Hall\ninfo@moylgrove.wales\n";
+	wp_mail($customer !== '' ? $customer : 'info@moylgrove.wales', "Payment received: $title", $message,
+		$customer !== '' ? ['Bcc: info@moylgrove.wales'] : []);
+}
+
+add_action('moylgrove_check_payment', 'moylgrove_check_payment');
+function moylgrove_check_payment($id) {
+	moylgrove_reconcile_booking((int)$id, true);
+}
+
 function moylgrove_capture_paypal_order(WP_REST_Request $request) {
 	global $wpdb;
-	$order_id = sanitize_text_field($request->get_param('orderID'));
+	$order_id = preg_replace('/[^A-Za-z0-9]/', '', (string)$request->get_param('orderID'));
 	$id       = intval($request->get_param('id'));
 	if (!$order_id || !$id) {
 		return new WP_Error('missing_params', 'Missing orderID or id', ['status' => 400]);
@@ -207,66 +439,14 @@ function moylgrove_capture_paypal_order(WP_REST_Request $request) {
 		return new WP_Error('not_found', 'Booking not found', ['status' => 404]);
 	}
 
-	$token = moylgrove_get_paypal_token();
-	if (is_wp_error($token)) return $token;
-
-	$base_url = moylgrove_paypal_base_url();
-
-	// Look at the order before taking the money: it must be this booking's, not someone else's
-	$order_response = wp_remote_get("$base_url/v2/checkout/orders/" . rawurlencode($order_id), [
-		'headers' => ['Authorization' => "Bearer $token"],
-	]);
-	if (is_wp_error($order_response)) return $order_response;
-	if (!moylgrove_order_is_for_booking(json_decode(wp_remote_retrieve_body($order_response), true), $id)) {
-		error_log("moylgrove-forms: PayPal order $order_id is not for booking $id: " . substr(wp_remote_retrieve_body($order_response), 0, 1500));
+	$result = moylgrove_settle_order($id, $order_id);
+	if ($result === 'credited' || $result === 'already') {
+		return rest_ensure_response(['success' => true]);
+	}
+	if ($result === 'wrong_order') {
 		return new WP_Error('wrong_order', 'That payment is not for this booking', ['status' => 400]);
 	}
-
-	$response = wp_remote_post("$base_url/v2/checkout/orders/" . rawurlencode($order_id) . "/capture", [
-		'headers' => [
-			'Content-Type'  => 'application/json',
-			'Authorization' => "Bearer $token",
-		],
-		'body' => '{}',
-	]);
-
-	if (is_wp_error($response)) return $response;
-	$body = json_decode(wp_remote_retrieve_body($response), true);
-
-	if (($body['status'] ?? '') !== 'COMPLETED') {
-		error_log("moylgrove-forms: PayPal capture of order $order_id for booking $id failed: " . substr(wp_remote_retrieve_body($response), 0, 1500));
-		return new WP_Error('capture_failed', 'Payment capture failed', ['status' => 500]);
-	}
-
-	// Sum captured amounts
-	$amount = moylgrove_captured_amount($body, $id);
-	if ($amount <= 0) {
-		error_log("moylgrove-forms: PayPal order $order_id for booking $id captured nothing creditable: " . substr(wp_remote_retrieve_body($response), 0, 1500));
-		return new WP_Error('capture_failed', 'Payment capture failed', ['status' => 500]);
-	}
-
-	// Update paid amount in DB
-	if ($row) {
-		$data             = json_decode($row->text, true);
-		$previous         = (float)($data['paid'] ?? 0);
-		$data['paid']     = number_format(round($amount + $previous, 2), 2);
-		// The page reloads straight after this call; the form shortcode there has the email
-		// template, so it sends the confirmation when it sees this flag (and clears it).
-		$data['confirm_due'] = '1';
-		$wpdb->replace($table, [
-			'id'   => $id,
-			'time' => current_time('mysql'),
-			'name' => $row->name,
-			'text' => json_encode($data),
-		]);
-
-		// Cancel the pending "please pay" delayed email
-		wp_clear_scheduled_hook('moylgrove_delayed_email', [$id]);
-		delete_transient("moylgrove_pending_email_$id");
-
-	}
-
-	return rest_ensure_response(['success' => true]);
+	return new WP_Error('capture_failed', 'Payment capture failed', ['status' => 500]);
 }
 
 // ---- Delayed email: fires 5 minutes after a booking when payment has not yet been received.

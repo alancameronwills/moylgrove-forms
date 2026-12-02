@@ -127,7 +127,7 @@ function moylgrove_forms_table_shortcode($attributes = [], $content = null)
       $item['id'] = $row->id;
       $item['timestamp'] = $row->time;
       foreach (array_keys($item) as $k) {
-        if ($k === 'key') {
+        if ($k === 'key' || $k === 'pending_orders' || $k === 'paid_orders') {
           continue; // the booking's secret link key isn't for display
         }
         // Logged in user can see everything; others only see summed columns
