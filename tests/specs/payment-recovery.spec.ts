@@ -158,7 +158,7 @@ test("cron finds an approved order when nobody returns, and sends the page's own
   expect(sent).toHaveLength(1);
   // The email template of the booking's page, filled in for this booking
   expect(sent[0].message).toContain(`Thanks Test, total ${Number(total).toFixed(2)}, paid ${Number(total).toFixed(2)}.`);
-  expect(sent[0].subject).not.toContain('Payment received');
+  expect(sent[0].message).not.toContain('We have received your payment'); // not the fallback note
 
   wp('cron', id);
   await view(request, id, key);
@@ -174,7 +174,8 @@ test('cron falls back to a plain payment-received note when the page has no form
   wp('cron', id);
   const sent = confirmations();
   expect(sent).toHaveLength(1);
-  expect(sent[0].subject).toContain('Payment received');
+  expect(sent[0].subject).toBe('Booking at Moylgrove: payment received');
+  expect(sent[0].message).toContain('We have received your payment');
   expect(sent[0].message).toContain(`£${Number(total).toFixed(2)}`);
   expect(JSON.parse(wp('bookings', 'mg-test-missing-page')[0].raw).confirm_due).toBeUndefined();
 });
