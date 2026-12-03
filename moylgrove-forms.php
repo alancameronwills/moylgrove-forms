@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Moylgrove Forms
  * Description: Take details of event bookings
- * Version: 1.2.16
+ * Version: 1.2.17
  * Author: Alan Cameron Wills
  * Licence: GPLv2
  */
@@ -13,7 +13,7 @@
 // https://developer.wordpress.org/reference/classes/wpdb/
 
 global $moylgrove_forms_version;
-$moylgrove_forms_version = '1.2.16';
+$moylgrove_forms_version = '1.2.17';
 
 
 	const MG_BOOK_STATUS = 1;
@@ -336,8 +336,8 @@ function moylgrove_remember_order($id, $order_id) {
 /// sends it itself.
 /// Returns 'credited', 'already', 'waiting' (not approved yet), 'dead' (voided or expired),
 /// 'held' (capture pending at PayPal), 'declined' (the card or account was refused), 'wrong_order',
-/// 'failed' or 'error'. A declined order is not captured again unless $retry says the customer's
-/// browser has just reported a fresh approval of it.
+/// 'failed' or 'error'. A declined order is still looked at (and credited if PayPal says the money
+/// was captured after all) but is not captured again unless $retry says it has been approved afresh.
 function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false) {
 	$result = moylgrove_with_payment_lock($id, function () use ($id, $order_id, $notify, $retry) {
 		global $wpdb;
@@ -347,7 +347,6 @@ function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false)
 		if (!is_array($data)) return 'error';
 		if (isset(moylgrove_order_list($data['paid_orders'] ?? '')[$order_id])) return 'already';
 		$declined_at = moylgrove_order_list($data['declined_orders'] ?? '')[$order_id] ?? 0;
-		if ($declined_at && !$retry) return 'declined';
 
 		$forget = function ($result) use ($id, $order_id) {
 			moylgrove_update_booking($id, function (&$d) use ($order_id) {
@@ -374,6 +373,7 @@ function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false)
 		}
 
 		$status = $order['status'] ?? '';
+		if ($declined_at && !$retry && $status !== 'COMPLETED') return 'declined';
 		if ($status === 'APPROVED' && (float)($data['totalPrice'] ?? 0) - (float)($data['paid'] ?? 0) < 0.005) {
 			return $forget('dead'); // a left-over order: nothing is owed, so don't take it
 		}
@@ -428,6 +428,9 @@ function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false)
 			// This payment supersedes any other order started for the booking (an earlier try the
 			// customer abandoned): don't ask them to finish those, or capture them later
 			$d['pending_orders'] = '';
+			$declined = moylgrove_order_list($d['declined_orders'] ?? '');
+			unset($declined[$order_id]);
+			$d['declined_orders'] = moylgrove_order_list_string($declined);
 			$paid = moylgrove_order_list($d['paid_orders'] ?? '');
 			$paid[$order_id] = time();
 			$d['paid_orders'] = moylgrove_order_list_string($paid);
@@ -453,10 +456,16 @@ function moylgrove_reconcile_booking($id, $notify = false) {
 	$table = $wpdb->prefix . 'moylgrove_forms';
 	$row   = $wpdb->get_row($wpdb->prepare("SELECT text FROM $table WHERE id = %d", $id));
 	$data  = $row ? json_decode($row->text, true) : null;
-	if (!is_array($data) || empty($data['pending_orders'])) return 'none';
+	if (!is_array($data)) return 'none';
 
 	$results = [];
-	foreach (moylgrove_order_list($data['pending_orders']) as $order_id => $created) {
+	// While money is still owed, look again at recently declined orders: one may have gone through since
+	if ((float)($data['totalPrice'] ?? 0) - (float)($data['paid'] ?? 0) >= 0.005) {
+		foreach (moylgrove_order_list($data['declined_orders'] ?? '') as $order_id => $refused) {
+			if (time() - $refused < MG_DECLINE_SHOWN) $results[] = moylgrove_settle_order($id, $order_id, $notify);
+		}
+	}
+	foreach (moylgrove_order_list($data['pending_orders'] ?? '') as $order_id => $created) {
 		if (time() - $created > MG_ORDER_LIFETIME) {
 			moylgrove_with_payment_lock($id, function () use ($id, $order_id) {
 				moylgrove_update_booking($id, function (&$d) use ($order_id) {
@@ -627,7 +636,12 @@ function moylgrove_paypal_webhook(WP_REST_Request $request) {
 		return rest_ensure_response(['ignored' => 'not one of our bookings']);
 	}
 	// Nobody is looking at the page, so settling also sends the confirmation
-	$result = moylgrove_settle_order($booking_id, $order_id, true);
+	// An approval made after we recorded a decline is a new one, worth capturing; a redelivery of
+	// the approval that was declined is older than the decline
+	$data     = json_decode((string)$wpdb->get_var($wpdb->prepare("SELECT text FROM $table WHERE id = %d", $booking_id)), true);
+	$declined = moylgrove_order_list($data['declined_orders'] ?? '')[$order_id] ?? 0;
+	$fresh    = $type === 'CHECKOUT.ORDER.APPROVED' && $declined && strtotime((string)($event['create_time'] ?? '')) > $declined;
+	$result = moylgrove_settle_order($booking_id, $order_id, true, $fresh);
 	if ($result === 'error' || $result === 'failed') {
 		return new WP_Error('not_settled', 'Could not settle that order; please retry', ['status' => 500]);
 	}

@@ -539,3 +539,40 @@ test('what arrives at the webhook is logged, accepted or refused', async ({ requ
   expect(log[0]).toMatchObject({ type: 'CHECKOUT.ORDER.APPROVED', order, booking: String(id), outcome: 'OK: verified, order credited' });
   expect(log[1].outcome).toContain('REFUSED: PayPal did not confirm');
 });
+
+test.describe('a declined order that goes through after all', () => {
+  async function declined(request: APIRequestContext) {
+    const b = await newBooking(request);
+    const order = await startOrder(request, b.id, b.key);
+    mockOrder(order, { status: 'APPROVED', decline: true });
+    await capture(request, b.id, b.key, order);
+    return { ...b, order };
+  }
+  const paid = (total: string) => Number(total).toFixed(2);
+
+  test('is credited when the page is viewed and PayPal shows it captured', async ({ request }) => {
+    const { id, key, total, order } = await declined(request);
+    mockOrder(order, { status: 'COMPLETED' });
+    const html = await view(request, id, key);
+    expect(data().paid).toBe(paid(total));
+    expect(data().declined_orders).toBe('');
+    expect(html).not.toContain('var moylgrovePaymentState = "declined"');
+  });
+
+  test('is credited by the capture-completed webhook', async ({ request }) => {
+    const { id, total, order } = await declined(request);
+    mockOrder(order, { status: 'COMPLETED' });
+    await webhook(request, { event_type: 'PAYMENT.CAPTURE.COMPLETED', resource: { custom_id: String(id), supplementary_data: { related_ids: { order_id: order } } } });
+    expect(data().paid).toBe(paid(total));
+  });
+
+  test('is captured on a later approval, but not on redelivery of the old one', async ({ request }) => {
+    const { id, total, order } = await declined(request);
+    mockOrder(order, { decline: false });
+    const approval = (create_time: Date) => ({ event_type: 'CHECKOUT.ORDER.APPROVED', create_time: create_time.toISOString(), resource: { id: order, purchase_units: [{ custom_id: String(id) }] } });
+    await webhook(request, approval(new Date(Date.now() - 3600_000)));
+    expect(data().paid).toBe('0.00');
+    await webhook(request, approval(new Date(Date.now() + 5_000)));
+    expect(data().paid).toBe(paid(total));
+  });
+});
