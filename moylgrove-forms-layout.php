@@ -1019,11 +1019,11 @@ function setMenu() {
 					container.before(p);
 					return p;
 				};
-				var warning = jQuery('<p class="moylgrove-paypal-note" style="font-weight:bold;font-size:1rem">Paying by card? Your bank may open its app to check it\u2019s you. Afterwards, switch back to your browser and to the PayPal window to finish. Please don\u2019t search for this page again.</p>');
+				var warning = jQuery('<p class="moylgrove-paypal-note" style="font-weight:bold;font-size:1rem">Paying by card? Your bank might use its app to check it\u2019s you. Afterwards, switch back to this window and wait a few seconds for the transaction to go through.</p>');
 				container.before(warning);
 				if (moylgrovePaymentState === 'waiting') {
-					var unfinished = panel('<p><b>Your payment isn\u2019t finished.</b> If your bank has just checked your identity, open your browser\u2019s tabs and return to the PayPal window to finish paying. This page will update by itself when the payment arrives.</p>'
-						+ '<p>If you can\u2019t find that window, you can start again. Don\u2019t do this if your bank or PayPal shows that the money has been taken: email info@moylgrove.wales instead.</p>'
+					var unfinished = panel('<p><b>Your payment isn\u2019t finished.</b> Open your browser\u2019s tabs and return to the PayPal window to finish paying.</p>'
+						+ '<p>If you can\u2019t find that window, you can start again:</p>'
 						+ '<button type="button" id="moylgrove-start-again">Start payment again</button>');
 					container.hide();
 					warning.hide();
@@ -1084,7 +1084,7 @@ function setMenu() {
 						},
 						onError: function() {
 							moylgroveAttempt = moylgroveNewAttempt();
-							moylgrovePayPalMessage('Sorry, something went wrong with PayPal. If PayPal says it has taken your payment, please do not pay again: reload this page in a few minutes and we will register it (you will get an email). Otherwise you can try again, or contact info@moylgrove.wales.');
+							moylgrovePayPalMessage('Sorry, something went wrong with PayPal. Don\u2019t pay again: reload this page in a few minutes.');
 						},
 						onApprove: function(data) {
 							document.querySelector('#paypal-button-container').innerHTML = '<p style="font-size:1rem">Processing payment\u2026</p>';
