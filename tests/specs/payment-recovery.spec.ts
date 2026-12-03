@@ -423,3 +423,50 @@ test('the reminder email says payment has not arrived', async ({ request }) => {
   expect(sent[0].message).toContain('we have not received your payment');
   expect(sent[0].message).toContain(`id=${id}&key=`);
 });
+
+test.describe('changing a booking', () => {
+  const none = 'var moylgrovePaymentState = "none"';
+  const moreSeats = paidForm({ kids: '2', 'main#4': 'veggie' });
+  async function paidAfterTwoTries(request: APIRequestContext) {
+    const b = await newBooking(request);
+    const start = async (attempt: string) => (await (await request.post('/wp-json/moylgrove/v1/create-order', { data: { id: b.id, key: b.key, attempt } })).json()).id as string;
+    const abandoned = await start('first');
+    const used = await start('second');
+    mockOrder(used, { status: 'APPROVED' });
+    await capture(request, b.id, b.key, used);
+    await view(request, b.id, b.key);
+    return { ...b, abandoned };
+  }
+
+  test('adding a seat after paying shows the extra due, not an unfinished payment', async ({ request }) => {
+    const { id, key, total } = await paidAfterTwoTries(request);
+    expect(data().pending_orders).toBe('');
+    const { text } = await post(request, 'paid', moreSeats, id);
+    expect(Number(data().totalPrice)).toBeGreaterThan(Number(total));
+    expect(text).toContain(none);
+    expect(await view(request, id, key)).toContain(none);
+  });
+
+  test('an order left over from before the payment, as already stored, is ignored', async ({ request }) => {
+    const { id, key, abandoned } = await paidAfterTwoTries(request);
+    await post(request, 'paid', moreSeats, id);
+    wp('setfield', id, 'pending_orders', `${abandoned}@${Math.floor(Date.now() / 1000) - 120}`);
+    expect(await view(request, id, key)).toContain(none);
+  });
+
+  test('a left-over order is never captured when nothing is owed', async ({ request }) => {
+    const { id, key, total, abandoned } = await paidAfterTwoTries(request);
+    wp('setfield', id, 'pending_orders', `${abandoned}@${Math.floor(Date.now() / 1000) - 120}`);
+    mockOrder(abandoned, { status: 'APPROVED' });
+    await view(request, id, key);
+    expect(mockPayPal().orders[abandoned].status).toBe('APPROVED');
+    expect(data().paid).toBe(Number(total).toFixed(2));
+  });
+
+  test('submitting a change to an unpaid booking does not show the unfinished panel on that page', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    await startOrder(request, id, key);
+    const { text } = await post(request, 'paid', moreSeats, id);
+    expect(text).toContain(none);
+  });
+});

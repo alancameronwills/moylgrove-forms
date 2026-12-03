@@ -188,6 +188,10 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
 
 	$state = currentBookingState($rows[0] ?? null, $seats, $full);
 	$state['payment'] = moylgrove_payment_state($state['fields'], $reconciled);
+	// Someone who has just submitted a change is not in the middle of paying
+	if ($isBooking && $state['payment'] === 'waiting') {
+	  $state['payment'] = 'none';
+	}
 	// seatsBooked, paid, price, bookingMode, fields
 
   //echo "==A==";

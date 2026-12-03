@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Moylgrove Forms
  * Description: Take details of event bookings
- * Version: 1.2.13
+ * Version: 1.2.14
  * Author: Alan Cameron Wills
  * Licence: GPLv2
  */
@@ -13,7 +13,7 @@
 // https://developer.wordpress.org/reference/classes/wpdb/
 
 global $moylgrove_forms_version;
-$moylgrove_forms_version = '1.2.13';
+$moylgrove_forms_version = '1.2.14';
 
 
 	const MG_BOOK_STATUS = 1;
@@ -257,11 +257,12 @@ function moylgrove_payment_state($data, $result) {
 	if ($result === 'held') return 'held';
 	$pending  = moylgrove_order_list($data['pending_orders'] ?? '');
 	$declined = moylgrove_order_list($data['declined_orders'] ?? '');
+	$paid     = moylgrove_order_list($data['paid_orders'] ?? '');
 	$started  = $pending ? max($pending) : 0;
 	$refused  = $declined ? max($declined) : 0;
-	if ($started && time() - $started < MG_UNFINISHED_SHOWN) return 'waiting';
-	$paid = moylgrove_order_list($data['paid_orders'] ?? '');
-	if ($refused && time() - $refused < MG_DECLINE_SHOWN && $refused >= ($paid ? max($paid) : 0)) return 'declined';
+	$last     = $paid ? max($paid) : 0; // anything from before the latest payment is history
+	if ($started > $last && time() - $started < MG_UNFINISHED_SHOWN) return 'waiting';
+	if ($refused && $refused >= $last && time() - $refused < MG_DECLINE_SHOWN) return 'declined';
 	return 'none';
 }
 
@@ -373,6 +374,9 @@ function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false)
 		}
 
 		$status = $order['status'] ?? '';
+		if ($status === 'APPROVED' && (float)($data['totalPrice'] ?? 0) - (float)($data['paid'] ?? 0) < 0.005) {
+			return $forget('dead'); // a left-over order: nothing is owed, so don't take it
+		}
 		if ($status === 'APPROVED') {
 			$response = wp_remote_post("$base_url/v2/checkout/orders/" . rawurlencode($order_id) . "/capture", [
 				'headers' => [
@@ -421,9 +425,9 @@ function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false)
 			// The form shortcode, which has the email template, sends the confirmation when it
 			// sees this flag (and clears it): on the page reload, or for cron see below.
 			$d['confirm_due'] = '1';
-			$pending = moylgrove_order_list($d['pending_orders'] ?? '');
-			unset($pending[$order_id]);
-			$d['pending_orders'] = moylgrove_order_list_string($pending);
+			// This payment supersedes any other order started for the booking (an earlier try the
+			// customer abandoned): don't ask them to finish those, or capture them later
+			$d['pending_orders'] = '';
 			$paid = moylgrove_order_list($d['paid_orders'] ?? '');
 			$paid[$order_id] = time();
 			$d['paid_orders'] = moylgrove_order_list_string($paid);
