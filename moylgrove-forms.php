@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Moylgrove Forms
  * Description: Take details of event bookings
- * Version: 1.2.11
+ * Version: 1.2.12
  * Author: Alan Cameron Wills
  * Licence: GPLv2
  */
@@ -13,7 +13,7 @@
 // https://developer.wordpress.org/reference/classes/wpdb/
 
 global $moylgrove_forms_version;
-$moylgrove_forms_version = '1.2.11';
+$moylgrove_forms_version = '1.2.12';
 
 
 	const MG_BOOK_STATUS = 1;
@@ -78,6 +78,12 @@ function moylgrove_register_rest_routes() {
 		'callback'            => 'moylgrove_capture_paypal_order',
 		'permission_callback' => '__return_true',
 	]);
+	// PayPal's server-to-server notifications: authenticated by PayPal's signature, not by a booking key
+	register_rest_route('moylgrove/v1', '/paypal-webhook', [
+		'methods'             => 'POST',
+		'callback'            => 'moylgrove_paypal_webhook',
+		'permission_callback' => '__return_true',
+	]);
 }
 
 function moylgrove_paypal_base_url() {
@@ -136,10 +142,15 @@ function moylgrove_create_paypal_order(WP_REST_Request $request) {
 	if (is_wp_error($token)) return $token;
 
 	$base_url = moylgrove_paypal_base_url();
+	// A double-click (or retry) within ten minutes gets the same order back instead of a second one.
+	// The amount and the number of payments so far are in the key, so a later payment is a new order.
+	$request_id = sprintf('moylgrove-create-%d-%s-%d-%d', $id, number_format($amount_due, 2, '.', ''),
+		count(moylgrove_order_list($data['paid_orders'] ?? '')), floor(time() / 600));
 	$response = wp_remote_post("$base_url/v2/checkout/orders", [
 		'headers' => [
-			'Content-Type'  => 'application/json',
-			'Authorization' => "Bearer $token",
+			'Content-Type'      => 'application/json',
+			'Authorization'     => "Bearer $token",
+			'PayPal-Request-Id' => $request_id,
 		],
 		'body' => json_encode([
 			'intent'         => 'CAPTURE',
@@ -172,6 +183,18 @@ function moylgrove_order_is_for_booking($order, $id) {
 		if (!is_array($unit) || (string)($unit['custom_id'] ?? '') !== (string)$id) return false;
 	}
 	return true;
+}
+
+/// Does the order hold a capture for booking $id that PayPal has accepted but not completed (PENDING)?
+function moylgrove_has_held_capture($order, $id) {
+	foreach ((is_array($order) ? ($order['purchase_units'] ?? []) : []) as $unit) {
+		if (!is_array($unit)) continue;
+		foreach (($unit['payments']['captures'] ?? []) as $capture) {
+			$stamp = $capture['custom_id'] ?? ($unit['custom_id'] ?? '');
+			if ((string)$stamp === (string)$id && ($capture['status'] ?? '') === 'PENDING') return true;
+		}
+	}
+	return false;
 }
 
 /// Pounds actually captured for booking $id in a captured order: only completed captures,
@@ -266,7 +289,7 @@ function moylgrove_remember_order($id, $order_id) {
 /// an approved order is captured, an already captured one is credited, and either way only once.
 /// $notify: no page view is about to send the confirmation (we're in cron), so email a plain one here.
 /// Returns 'credited', 'already', 'waiting' (not approved yet), 'dead' (voided or expired),
-/// 'wrong_order', 'failed' or 'error'.
+/// 'held' (capture pending at PayPal), 'wrong_order', 'failed' or 'error'.
 function moylgrove_settle_order($id, $order_id, $notify = false) {
 	return moylgrove_with_payment_lock($id, function () use ($id, $order_id, $notify) {
 		global $wpdb;
@@ -321,6 +344,12 @@ function moylgrove_settle_order($id, $order_id, $notify = false) {
 		}
 
 		$amount = moylgrove_captured_amount($order, $id);
+		if ($amount <= 0 && moylgrove_has_held_capture($order, $id)) {
+			// PayPal has the money but is holding it (e.g. for review). It will tell us with a
+			// PAYMENT.CAPTURE.COMPLETED webhook, which settles this order again.
+			error_log("moylgrove-forms: PayPal order $order_id for booking $id has a capture that is pending, not yet creditable");
+			return 'held';
+		}
 		if ($amount <= 0) {
 			error_log("moylgrove-forms: PayPal order $order_id for booking $id captured nothing creditable: " . substr(json_encode($order), 0, 1500));
 			return 'failed';
@@ -424,6 +453,73 @@ function moylgrove_check_payment($id) {
 	moylgrove_reconcile_booking((int)$id, true);
 }
 
+/// Is this request really from PayPal? Ask PayPal to check the signature of the raw body.
+function moylgrove_verify_webhook(WP_REST_Request $request, $raw) {
+	$mode       = get_option('moylgrove_paypal_mode', 'sandbox');
+	$webhook_id = trim((string)get_option("moylgrove_paypal_webhook_id_$mode", ''));
+	if ($webhook_id === '') {
+		error_log('moylgrove-forms: PayPal webhook received but no webhook ID is set on the Moylgrove Forms admin page');
+		return false;
+	}
+	$token = moylgrove_get_paypal_token();
+	if (is_wp_error($token)) return false;
+	$headers = [];
+	foreach (['auth_algo', 'cert_url', 'transmission_id', 'transmission_sig', 'transmission_time'] as $h) {
+		$headers[$h] = (string)$request->get_header('paypal_' . $h);
+		if ($headers[$h] === '') return false;
+	}
+	// The event must go to PayPal exactly as received, so build the JSON around the raw body
+	$body = '{"auth_algo":' . json_encode($headers['auth_algo'])
+		. ',"cert_url":' . json_encode($headers['cert_url'])
+		. ',"transmission_id":' . json_encode($headers['transmission_id'])
+		. ',"transmission_sig":' . json_encode($headers['transmission_sig'])
+		. ',"transmission_time":' . json_encode($headers['transmission_time'])
+		. ',"webhook_id":' . json_encode($webhook_id)
+		. ',"webhook_event":' . $raw . '}';
+	$response = wp_remote_post(moylgrove_paypal_base_url() . '/v1/notifications/verify-webhook-signature', [
+		'headers' => ['Content-Type' => 'application/json', 'Authorization' => "Bearer $token"],
+		'body'    => $body,
+	]);
+	if (is_wp_error($response)) return false;
+	$reply = json_decode(wp_remote_retrieve_body($response), true);
+	return is_array($reply) && ($reply['verification_status'] ?? '') === 'SUCCESS';
+}
+
+/// PayPal's notifications. They only tell us which order to look at: the money is credited by
+/// moylgrove_settle_order, from what PayPal says about the order when we ask it, never from the
+/// notification's own contents. 200 means "got it" (PayPal stops retrying); 500 asks PayPal to retry.
+function moylgrove_paypal_webhook(WP_REST_Request $request) {
+	global $wpdb;
+	$raw = $request->get_body();
+	if (!moylgrove_verify_webhook($request, $raw)) {
+		return new WP_Error('bad_signature', 'Could not verify this notification', ['status' => 400]);
+	}
+	$event    = json_decode($raw, true);
+	$type     = is_array($event) ? ($event['event_type'] ?? '') : '';
+	$resource = is_array($event) ? ($event['resource'] ?? []) : [];
+	if ($type === 'CHECKOUT.ORDER.APPROVED') {
+		$order_id   = $resource['id'] ?? '';
+		$booking_id = $resource['purchase_units'][0]['custom_id'] ?? '';
+	} elseif ($type === 'PAYMENT.CAPTURE.COMPLETED') {
+		$order_id   = $resource['supplementary_data']['related_ids']['order_id'] ?? '';
+		$booking_id = $resource['custom_id'] ?? '';
+	} else {
+		return rest_ensure_response(['ignored' => $type]);
+	}
+	$order_id   = preg_replace('/[^A-Za-z0-9]/', '', (string)$order_id);
+	$booking_id = ctype_digit((string)$booking_id) ? (int)$booking_id : 0;
+	$table = $wpdb->prefix . 'moylgrove_forms';
+	if ($order_id === '' || !$booking_id || !$wpdb->get_var($wpdb->prepare("SELECT id FROM $table WHERE id = %d", $booking_id))) {
+		return rest_ensure_response(['ignored' => 'not one of our bookings']);
+	}
+	// Nobody is looking at the page, so settling also sends the confirmation
+	$result = moylgrove_settle_order($booking_id, $order_id, true);
+	if ($result === 'error' || $result === 'failed') {
+		return new WP_Error('not_settled', 'Could not settle that order; please retry', ['status' => 500]);
+	}
+	return rest_ensure_response(['result' => $result]);
+}
+
 function moylgrove_capture_paypal_order(WP_REST_Request $request) {
 	global $wpdb;
 	$order_id = preg_replace('/[^A-Za-z0-9]/', '', (string)$request->get_param('orderID'));
@@ -442,6 +538,9 @@ function moylgrove_capture_paypal_order(WP_REST_Request $request) {
 	$result = moylgrove_settle_order($id, $order_id);
 	if ($result === 'credited' || $result === 'already') {
 		return rest_ensure_response(['success' => true]);
+	}
+	if ($result === 'held') {
+		return rest_ensure_response(['success' => false, 'held' => true]);
 	}
 	if ($result === 'wrong_order') {
 		return new WP_Error('wrong_order', 'That payment is not for this booking', ['status' => 400]);

@@ -12,6 +12,8 @@ function moylgrove_register_paypal_settings() {
     register_setting('moylgrove_paypal', 'moylgrove_paypal_secret_live');
     register_setting('moylgrove_paypal', 'moylgrove_paypal_client_id_sandbox');
     register_setting('moylgrove_paypal', 'moylgrove_paypal_secret_sandbox');
+    register_setting('moylgrove_paypal', 'moylgrove_paypal_webhook_id_live');
+    register_setting('moylgrove_paypal', 'moylgrove_paypal_webhook_id_sandbox');
 }
  
 function moylgrove_forms_admin_page(){
@@ -63,6 +65,9 @@ In the standard form, just after the section label "Price", the colon has a link
 <p>If a customer pays at PayPal but the page says <i>"We could not confirm your payment"</i>, PayPal has the money but the booking doesn't yet show it as paid.
 	Check the payment in PayPal, then record it against the booking (ask your web administrator to set the booking's <code>paid</code> amount).
 	The reason is written to the website's PHP error log, on a line starting <code>moylgrove-forms: PayPal</code>.</p>
+
+<p>PayPal also tells the website directly when a payment is approved or completed (a <i>webhook</i>, set up under PayPal Settings below), so a payment is normally registered within seconds even if the customer never returns to the page after their bank's verification step.
+	If you haven't set the webhook up, the website still checks by itself when the customer reopens their booking and a few times in the following two hours.</p>
 
 <h3>Refunds</h3>
 <p>If, after they have paid for some tickets, a customer changes the booking to reduce the number of seats they want, then we'll owe them a refund. 
@@ -260,7 +265,19 @@ and underneath that a <b>Custom bookings table</b>.</p>
 <input type="password" name="moylgrove_paypal_secret_sandbox" size="80"
   value="<?php echo esc_attr(get_option('moylgrove_paypal_secret_sandbox','')); ?>"/>
 </td></tr>
+<tr><th>Live Webhook ID</th><td>
+<input type="text" name="moylgrove_paypal_webhook_id_live" size="80"
+  value="<?php echo esc_attr(get_option('moylgrove_paypal_webhook_id_live','')); ?>"/>
+</td></tr>
+<tr><th>Sandbox Webhook ID</th><td>
+<input type="text" name="moylgrove_paypal_webhook_id_sandbox" size="80"
+  value="<?php echo esc_attr(get_option('moylgrove_paypal_webhook_id_sandbox','')); ?>"/>
+</td></tr>
 </table>
+<p>To set up the webhook: in your PayPal app (developer.paypal.com &rarr; Apps &amp; Credentials &rarr; your app &rarr; Webhooks, for Live or Sandbox) add this URL
+	<code><?php echo esc_html(rest_url('moylgrove/v1/paypal-webhook')); ?></code>
+	and subscribe it to <b>Checkout order approved</b> and <b>Payment capture completed</b>. Then copy the <i>Webhook ID</i> PayPal shows into the matching box above.
+	The site must be reachable from the internet over https.</p>
 <?php submit_button(); ?>
 </form>
 <?php

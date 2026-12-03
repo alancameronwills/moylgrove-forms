@@ -149,12 +149,24 @@ export async function login(page: Page, role: Role) {
 }
 
 /** The mocked PayPal (see paypal-mock-mu.php): its orders and the calls made to it. */
-export function mockPayPal(): { orders: Record<string, { status: string; custom_id: string; amount: string }>; calls: string[] } {
+export function mockPayPal(): { orders: Record<string, { status: string; custom_id: string; amount: string; capture_status?: string }>; calls: string[]; verifies?: string[] } {
   return fs.existsSync(PAYPAL_STATE) ? JSON.parse(fs.readFileSync(PAYPAL_STATE, 'utf8')) : { orders: {}, calls: [] };
 }
 /** Change a mocked order, e.g. {status: 'APPROVED'} as when the customer finishes the bank's verification. */
-export function mockOrder(id: string, change: Partial<{ status: string; custom_id: string }>) {
+export function mockOrder(id: string, change: Partial<{ status: string; custom_id: string; capture_status: string }>) {
   const s = mockPayPal();
   Object.assign(s.orders[id], change);
   fs.writeFileSync(PAYPAL_STATE, JSON.stringify(s));
+}
+
+/** POST a PayPal notification as PayPal would, signed unless `sig` is 'bad' (the mock rejects that signature). */
+export async function webhook(request: APIRequestContext, event: object, sig = 'good') {
+  return request.post('/wp-json/moylgrove/v1/paypal-webhook', {
+    data: JSON.stringify(event),
+    headers: {
+      'content-type': 'application/json',
+      'paypal-auth-algo': 'SHA256withRSA', 'paypal-cert-url': 'https://api.sandbox.paypal.com/cert',
+      'paypal-transmission-id': 'tid-1', 'paypal-transmission-sig': sig, 'paypal-transmission-time': '2026-12-02T10:00:00Z',
+    },
+  });
 }

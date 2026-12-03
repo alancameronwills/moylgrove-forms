@@ -994,13 +994,26 @@ function setMenu() {
 
 				<?php if ($state['bookingMode'] == MG_PAY_STATUS && !empty($prices)): ?>
 				if (typeof paypal !== 'undefined') {
+					var moylgrovePayPalMessage = function(text) {
+						jQuery('#moylgrove-paypal-msg').remove();
+						jQuery('#paypal-button-container').after(jQuery('<p id="moylgrove-paypal-msg" style="font-size:1rem"></p>').text(text));
+					};
 					paypal.Buttons({
 						createOrder: function() {
 							return fetch(<?= json_encode(rest_url('moylgrove/v1/create-order')) ?>, {
 								method: 'POST',
 								headers: {'Content-Type': 'application/json'},
 								body: JSON.stringify({id: window.id, key: window.key})
-							}).then(r => r.json()).then(data => data.id);
+							}).then(r => r.json()).then(function(data) {
+								if (!data || !data.id) throw new Error('no order');
+								return data.id;
+							});
+						},
+						onCancel: function() {
+							moylgrovePayPalMessage('Your payment was cancelled and nothing has been taken. You can try again when you are ready.');
+						},
+						onError: function() {
+							moylgrovePayPalMessage('Sorry, something went wrong with PayPal. If PayPal says it has taken your payment, please do not pay again: reload this page in a few minutes and we will register it (you will get an email). Otherwise you can try again, or contact info@moylgrove.wales.');
 						},
 						onApprove: function(data) {
 							document.querySelector('#paypal-button-container').innerHTML = '<p style="font-size:1rem">Processing payment\u2026</p>';
@@ -1011,6 +1024,11 @@ function setMenu() {
 								headers: {'Content-Type': 'application/json'},
 								body: JSON.stringify({orderID: data.orderID, id: bookingId, key: window.key})
 							}).then(function(r) { return r.json(); }).then(function(result) {
+									if (result && result.held) {
+										document.querySelector('#paypal-button-container').innerHTML =
+											'<p style="font-size:1rem">PayPal has accepted your payment but is holding it for a short check. Please do not pay again: we will register it and email you when PayPal releases it.</p>';
+										return;
+									}
 									if (!result || !result.success) {
 										throw new Error('not credited');
 									}

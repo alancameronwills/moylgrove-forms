@@ -1,10 +1,10 @@
 <?php
 // Installed by moylgrove-forms/tests; removed by its teardown. Stands in for PayPal's REST API
 // (sandbox) so the tests can create, approve and capture orders without the network.
-// Orders live in a JSON file the tests edit: {"seq":n,"orders":{id:{status,custom_id,amount}},"calls":[...]}
+// Orders live in a JSON file the tests edit: {"seq":n,"orders":{id:{status,custom_id,amount,capture_status?}},"calls":[...],"verifies":[raw bodies]}
 const MG_MOCK_STATE = __STATE__;
 
-foreach (['moylgrove_paypal_mode' => 'sandbox', 'moylgrove_paypal_client_id_sandbox' => 'test', 'moylgrove_paypal_secret_sandbox' => 'test'] as $name => $value) {
+foreach (['moylgrove_paypal_mode' => 'sandbox', 'moylgrove_paypal_client_id_sandbox' => 'test', 'moylgrove_paypal_secret_sandbox' => 'test', 'moylgrove_paypal_webhook_id_sandbox' => 'WH-TEST'] as $name => $value) {
   add_filter("pre_option_$name", function () use ($value) { return $value; });
 }
 
@@ -19,7 +19,7 @@ function mg_mock_state($new = null) {
 function mg_mock_order($id, $o) {
   $unit = ['custom_id' => $o['custom_id'], 'amount' => ['currency_code' => 'GBP', 'value' => $o['amount']]];
   if ($o['status'] === 'COMPLETED') {
-    $unit['payments'] = ['captures' => [['status' => 'COMPLETED', 'amount' => $unit['amount'], 'custom_id' => $o['custom_id']]]];
+    $unit['payments'] = ['captures' => [['status' => $o['capture_status'] ?? 'COMPLETED', 'amount' => $unit['amount'], 'custom_id' => $o['custom_id']]]];
   }
   return ['id' => $id, 'status' => $o['status'], 'purchase_units' => [$unit]];
 }
@@ -34,11 +34,20 @@ add_filter('pre_http_request', function ($pre, $args, $url) {
   };
   mg_mock_state(function ($s) use ($method, $path) { $s['calls'][] = "$method $path"; return $s; });
   if ($path === '/v1/oauth2/token') return $reply(['access_token' => 'mock']);
+  if ($method === 'POST' && $path === '/v1/notifications/verify-webhook-signature') {
+    $req = json_decode($args['body'], true);
+    mg_mock_state(function ($s) use ($args) { $s['verifies'][] = $args['body']; return $s; });
+    $ok = is_array($req) && ($req['transmission_sig'] ?? '') !== 'bad' && ($req['webhook_id'] ?? '') === 'WH-TEST' && isset($req['webhook_event']);
+    return $reply(['verification_status' => $ok ? 'SUCCESS' : 'FAILURE']);
+  }
   if ($method === 'POST' && $path === '/v2/checkout/orders') {
     $req = json_decode($args['body'], true);
+    $rid = $args['headers']['PayPal-Request-Id'] ?? null;
     $id = null;
-    mg_mock_state(function ($s) use ($req, &$id) {
+    mg_mock_state(function ($s) use ($req, $rid, &$id) {
+      if ($rid && isset($s['reqs'][$rid])) { $id = $s['reqs'][$rid]; return $s; } // same request id: same order
       $id = 'MGORD' . (++$s['seq']);
+      if ($rid) $s['reqs'][$rid] = $id;
       $u = $req['purchase_units'][0];
       $s['orders'][$id] = ['status' => 'CREATED', 'custom_id' => $u['custom_id'], 'amount' => $u['amount']['value']];
       return $s;

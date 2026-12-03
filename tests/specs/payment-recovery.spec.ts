@@ -1,5 +1,5 @@
 import { test, expect, APIRequestContext } from '@playwright/test';
-import { wp, post, paidForm, bookings, mails, keyOf, pageUrl, mockPayPal, mockOrder } from '../lib';
+import { wp, post, paidForm, bookings, mails, keyOf, pageUrl, mockPayPal, mockOrder, webhook } from '../lib';
 
 // The customer is sent to their bank to verify a card, and comes back some other way (a search
 // engine, another tab): the page that started the payment is gone, so its script never captures it.
@@ -194,4 +194,118 @@ test('payment bookkeeping is not shown in the page source', async ({ request }) 
   const html = await view(request, id, key);
   expect(html).not.toContain('pending_orders');
   expect(html).not.toContain('paid_orders');
+});
+
+test('two clicks on the PayPal button within moments get the same order', async ({ request }) => {
+  const { id, key } = await newBooking(request);
+  const a = await startOrder(request, id, key);
+  const b = await startOrder(request, id, key);
+  expect(b).toBe(a);
+  expect(Object.keys(mockPayPal().orders)).toHaveLength(1);
+});
+
+test('capture-order for a capture PayPal is holding says so, credits nothing, and the webhook credits it later', async ({ request }) => {
+  const { id, key, total } = await newBooking(request);
+  const order = await startOrder(request, id, key);
+  mockOrder(order, { status: 'APPROVED', capture_status: 'PENDING' });
+  const res = await request.post('/wp-json/moylgrove/v1/capture-order', { data: { id, key, orderID: order } });
+  expect(res.status()).toBe(200);
+  expect(await res.json()).toMatchObject({ success: false, held: true });
+  expect(data().paid).toBe('0.00');
+  expect(data().pending_orders).toContain(order);
+
+  mockOrder(order, { capture_status: 'COMPLETED' }); // PayPal releases it and tells us
+  const hook = await webhook(request, { event_type: 'PAYMENT.CAPTURE.COMPLETED', resource: { custom_id: String(id), supplementary_data: { related_ids: { order_id: order } } } });
+  expect(hook.status()).toBe(200);
+  expect(data().paid).toBe(Number(total).toFixed(2));
+  expect(confirmations()).toHaveLength(1);
+});
+
+test.describe('PayPal webhook', () => {
+  const approved = (order: string, id: number) => ({ event_type: 'CHECKOUT.ORDER.APPROVED', resource: { id: order, purchase_units: [{ custom_id: String(id) }] } });
+
+  test('an approved-order notification captures and credits with nobody on the page, and sends the confirmation', async ({ request }) => {
+    const { id, key, total } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED' });
+    const res = await webhook(request, approved(order, id));
+    expect(res.status()).toBe(200);
+    expect(data().paid).toBe(Number(total).toFixed(2));
+    expect(data().confirm_due).toBeUndefined();
+    const sent = confirmations();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].message).toContain(`Thanks Test, total ${Number(total).toFixed(2)}, paid ${Number(total).toFixed(2)}.`);
+  });
+
+  test('PayPal is asked to verify the signature of the raw body', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    await webhook(request, approved(order, id));
+    const sent = mockPayPal().verifies!;
+    expect(sent).toHaveLength(1);
+    const body = JSON.parse(sent[0]);
+    expect(body).toMatchObject({ webhook_id: 'WH-TEST', transmission_id: 'tid-1', auth_algo: 'SHA256withRSA' });
+    expect(body.webhook_event.event_type).toBe('CHECKOUT.ORDER.APPROVED');
+  });
+
+  test('a notification that fails verification is refused and nothing is captured', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED' });
+    const res = await webhook(request, approved(order, id), 'bad');
+    expect(res.status()).toBe(400);
+    expect(data().paid).toBe('0.00');
+    expect(mockPayPal().orders[order].status).toBe('APPROVED');
+  });
+
+  test('a notification without PayPal headers is refused', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED' });
+    const res = await request.post('/wp-json/moylgrove/v1/paypal-webhook', { data: JSON.stringify(approved(order, id)), headers: { 'content-type': 'application/json' } });
+    expect(res.status()).toBe(400);
+    expect(data().paid).toBe('0.00');
+  });
+
+  test('the same notification delivered twice credits and emails once', async ({ request }) => {
+    const { id, key, total } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED' });
+    for (let i = 0; i < 2; i++) expect((await webhook(request, approved(order, id))).status()).toBe(200);
+    expect(data().paid).toBe(Number(total).toFixed(2));
+    expect(confirmations()).toHaveLength(1);
+  });
+
+  test('what the notification claims is not trusted: an order for another booking is not credited', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED', custom_id: String(id + 1000) });
+    const res = await webhook(request, approved(order, id)); // claims it is ours
+    expect(res.status()).toBe(200);
+    expect(data().paid).toBe('0.00');
+    expect(mockPayPal().orders[order].status).toBe('APPROVED');
+  });
+
+  test('other event types, and orders not ours, are acknowledged and ignored', async ({ request }) => {
+    const { id } = await newBooking(request);
+    expect((await webhook(request, { event_type: 'PAYMENT.CAPTURE.DENIED', resource: { custom_id: String(id) } })).status()).toBe(200);
+    expect((await webhook(request, approved('NOSUCHORDER', 999999))).status()).toBe(200);
+    expect(data().paid).toBe('0.00');
+  });
+
+  test('the webhook also settles an order the page never recorded as pending', async ({ request }) => {
+    const { id, key, total } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    wp('setfield', id, 'pending_orders', '');
+    mockOrder(order, { status: 'APPROVED' });
+    await webhook(request, approved(order, id));
+    expect(data().paid).toBe(Number(total).toFixed(2));
+  });
+});
+
+test('the page offers cancel and error messages on the PayPal buttons', async ({ request }) => {
+  const { id, key } = await newBooking(request);
+  const html = await view(request, id, key);
+  expect(html).toContain('onCancel');
+  expect(html).toContain('onError');
 });
