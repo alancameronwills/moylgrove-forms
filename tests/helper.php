@@ -43,6 +43,7 @@ function clear_rows()
   wp_cache_flush();
   @unlink($mailLog);
   @unlink($GLOBALS['paypalState']);
+  @unlink(__DIR__ . '/.mail-fail');
   wp_clear_scheduled_hook('moylgrove_check_payment');
 }
 
@@ -85,6 +86,7 @@ switch ($cmd) {
     }
     file_put_contents($muPlugin, "<?php\n// Installed by moylgrove-forms/tests; removed by its teardown.\n"
       . "add_filter('pre_wp_mail', function (\$r, \$a) {\n"
+      . "  if (file_exists(" . var_export(__DIR__ . '/.mail-fail', true) . ")) return false;\n"
       . "  file_put_contents(" . var_export($mailLog, true) . ", json_encode(['to' => \$a['to'], 'subject' => \$a['subject'], 'message' => \$a['message'], 'headers' => \$a['headers']], JSON_INVALID_UTF8_SUBSTITUTE) .\"\\n\", FILE_APPEND);\n"
       . "  return true;\n}, 10, 2);\n");
     file_put_contents($muPayPal, str_replace('__STATE__', var_export($paypalState, true), file_get_contents(__DIR__ . '/paypal-mock-mu.php')));

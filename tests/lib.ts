@@ -10,6 +10,7 @@ const MYSQL = process.env.MG_MYSQL || 'C:/Users/alan/UniServerZ/core/mysql/bin/m
 const DB = { user: process.env.MG_DB_USER || 'root', pass: process.env.MG_DB_PASS || 'root', name: process.env.MG_DB_NAME || 'wordpress' };
 const PREFIX = process.env.MG_DB_PREFIX || 'wp_';
 const MAIL_LOG = path.join(__dirname, '.mail-log.jsonl');
+const MAIL_FAIL = path.join(__dirname, '.mail-fail');
 const PAYPAL_STATE = path.join(__dirname, '.paypal-mock.json');
 
 /** Run SQL with the mysql command-line client; returns the tab-separated rows (no escaping, no headers). */
@@ -47,6 +48,7 @@ export function wp(cmd: string, ...args: (string | number)[]): any {
            DELETE FROM ${PREFIX}options WHERE option_name LIKE '\_transient\_moylgrove\_%' OR option_name LIKE '\_transient\_timeout\_moylgrove\_%' OR option_name LIKE 'seatCount\_mg-test-%'`);
       fs.rmSync(MAIL_LOG, { force: true });
       fs.rmSync(PAYPAL_STATE, { force: true });
+      fs.rmSync(MAIL_FAIL, { force: true });
       return true;
     case 'bookings':
       return sql(`SELECT id, text FROM ${table()} WHERE name = '${String(args[0]).replace(/[^a-z0-9-]/gi, '')}' ORDER BY id`)
@@ -169,4 +171,10 @@ export async function webhook(request: APIRequestContext, event: object, sig = '
       'paypal-transmission-id': 'tid-1', 'paypal-transmission-sig': sig, 'paypal-transmission-time': '2026-12-02T10:00:00Z',
     },
   });
+}
+
+/** Make the (captured) mail system refuse everything, or work again. */
+export function mailFails(fails: boolean) {
+  if (fails) fs.writeFileSync(MAIL_FAIL, '');
+  else fs.rmSync(MAIL_FAIL, { force: true });
 }

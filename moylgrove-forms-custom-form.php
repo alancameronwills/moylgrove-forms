@@ -134,7 +134,7 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
       $data['key'] = moylgrove_new_booking_key();
     }
     // Internal payment bookkeeping isn't on the form: carry it over
-    foreach (['pending_orders', 'paid_orders', 'declined_orders', 'confirm_due'] as $internal) {
+    foreach (['pending_orders', 'paid_orders', 'declined_orders', 'confirm_due', 'confirm_tries'] as $internal) {
       if (!empty($previous[$internal])) {
         $data[$internal] = $previous[$internal];
       }
@@ -213,27 +213,22 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
 
       moylgrove_print_form($template, $state, $name, $id, $seats, $submit, $full, $prices);
 	  $bookingMode = $state['bookingMode'];
-      if (!empty($state['fields']['confirm_due'])) {
-        // A payment was captured since the last page view (the capture handler set this flag
-        // and the page has just reloaded): send the payment confirmation, once.
-        // Clear the flag first so a refresh or a second tab can't send it again.
-        $paidData = $state['fields'];
-        unset($paidData['confirm_due']);
-        $wpdb->replace($table_name, [
-          'id' => $id,
-          'time' => current_time('mysql'),
-          'name' => $name,
-          'text' => json_encode($paidData),
-        ]);
-        $state['fields'] = $paidData;
-        moylgrove_send_email(
+      if (!empty($state['fields']['confirm_due']) && moylgrove_claim_confirmation($id)) {
+        // A payment has been credited and its confirmation not yet sent. Claiming it first means
+        // a refresh, a second tab or the server's own sending can't send it twice.
+        unset($state['fields']['confirm_due']);
+        $GLOBALS['moylgrove_confirmation_tried'] = true;
+        $sent = moylgrove_send_email(
           $email_template,
           $state,
           get_the_title($current_post),
           moylgrove_booking_link(get_permalink($current_post), $id, $state['fields']),
           "Moylgrove Old School Hall",
-          $bcc
+          $bcc,
+          '',
+          "payment received"
         );
+        moylgrove_confirmation_result($id, $sent);
       } elseif ($isBooking && ($bookingMode == MG_BOOKED_STATUS || $bookingMode == MG_CANCELLED_STATUS)) {
         // Free event (no payment needed) or cancellation: send immediately.
         moylgrove_send_email(

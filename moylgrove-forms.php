@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Moylgrove Forms
  * Description: Take details of event bookings
- * Version: 1.2.14
+ * Version: 1.2.15
  * Author: Alan Cameron Wills
  * Licence: GPLv2
  */
@@ -13,7 +13,7 @@
 // https://developer.wordpress.org/reference/classes/wpdb/
 
 global $moylgrove_forms_version;
-$moylgrove_forms_version = '1.2.14';
+$moylgrove_forms_version = '1.2.15';
 
 
 	const MG_BOOK_STATUS = 1;
@@ -275,9 +275,8 @@ function moylgrove_payment_status(WP_REST_Request $request) {
 	if (!$row || !moylgrove_booking_key_ok(json_decode($row->text, true), moylgrove_clean_key($request->get_param('key')))) {
 		return new WP_Error('not_found', 'Booking not found', ['status' => 404]);
 	}
-	$result = moylgrove_reconcile_booking($id);
+	$result = moylgrove_reconcile_booking($id, true);
 	$row    = $wpdb->get_row($wpdb->prepare("SELECT text FROM $table WHERE id = %d", $id));
-	// A payment credited just now: the page reloads, and that view sends the confirmation
 	return rest_ensure_response(['state' => $result === 'credited' ? 'paid' : moylgrove_payment_state(json_decode($row->text, true), $result)]);
 }
 
@@ -333,7 +332,8 @@ function moylgrove_remember_order($id, $order_id) {
 
 /// Bring a PayPal order for booking $id up to date, whatever the browser did or didn't do:
 /// an approved order is captured, an already captured one is credited, and either way only once.
-/// $notify: no page view is about to send the confirmation (we're in cron), so email a plain one here.
+/// $notify: send the confirmation now. False only while a booking page is being rendered, which
+/// sends it itself.
 /// Returns 'credited', 'already', 'waiting' (not approved yet), 'dead' (voided or expired),
 /// 'held' (capture pending at PayPal), 'declined' (the card or account was refused), 'wrong_order',
 /// 'failed' or 'error'. A declined order is not captured again unless $retry says the customer's
@@ -422,8 +422,8 @@ function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false)
 
 		moylgrove_update_booking($id, function (&$d) use ($order_id, $amount) {
 			$d['paid'] = number_format(round($amount + (float)($d['paid'] ?? 0), 2), 2, '.', '');
-			// The form shortcode, which has the email template, sends the confirmation when it
-			// sees this flag (and clears it): on the page reload, or for cron see below.
+			// A confirmation is owed. The form shortcode, which has the email template, sends it
+			// and clears this: run for it just below, or by the page view that got us here.
 			$d['confirm_due'] = '1';
 			// This payment supersedes any other order started for the booking (an earlier try the
 			// customer abandoned): don't ask them to finish those, or capture them later
@@ -437,11 +437,12 @@ function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false)
 		wp_clear_scheduled_hook('moylgrove_delayed_email', [$id]);
 		delete_transient("moylgrove_pending_email_$id");
 
-		if ($notify) moylgrove_send_payment_confirmation($id, $amount);
 		return 'credited';
 	});
 	// One line for every outcome, so a customer's problem can be traced
 	error_log("moylgrove-forms: PayPal settle of order $order_id for booking $id: $result");
+	// Outside the lock: rendering the page and sending mail can take a while
+	if ($notify && $result === 'credited') moylgrove_send_payment_confirmation($id);
 	return $result;
 }
 
@@ -474,36 +475,77 @@ function moylgrove_reconcile_booking($id, $notify = false) {
 	return 'none';
 }
 
-/// Nobody is looking at the booking's page (we're in cron), so send the confirmation ourselves:
-/// the booking's row names its page, and the page's shortcode holds the email template. Render the
-/// page content for this booking; the shortcode sees `confirm_due` and sends the usual email.
-/// If that can't be done (page gone, or the form isn't in the post content), send a plain note.
-function moylgrove_send_payment_confirmation($id, $amount) {
+/// Take on the job of sending the booking's owed confirmation: true for exactly one caller.
+function moylgrove_claim_confirmation($id) {
+	return moylgrove_with_payment_lock($id, function () use ($id) {
+		$claimed = false;
+		moylgrove_update_booking($id, function (&$d) use (&$claimed) {
+			$claimed = !empty($d['confirm_due']);
+			unset($d['confirm_due']);
+		});
+		return $claimed;
+	});
+}
+
+const MG_CONFIRM_TRIES = 5;
+
+/// After trying to send a claimed confirmation: if the mail system refused it, owe it again and
+/// have cron retry (a view of the booking will too), up to MG_CONFIRM_TRIES attempts.
+function moylgrove_confirmation_result($id, $sent) {
+	$tries = 0;
+	moylgrove_with_payment_lock($id, function () use ($id, $sent, &$tries) {
+		moylgrove_update_booking($id, function (&$d) use ($sent, &$tries) {
+			if ($sent) {
+				unset($d['confirm_tries']);
+				return;
+			}
+			$tries = (int)($d['confirm_tries'] ?? 0) + 1;
+			$d['confirm_tries'] = (string)$tries;
+			if ($tries < MG_CONFIRM_TRIES) $d['confirm_due'] = '1';
+		});
+	});
+	if ($sent) return;
+	if ($tries < MG_CONFIRM_TRIES) {
+		error_log("moylgrove-forms: confirmation for booking $id not sent (attempt $tries); will retry");
+		wp_schedule_single_event(time() + 15 * $tries * MINUTE_IN_SECONDS, 'moylgrove_check_payment', [$id]);
+	} else {
+		error_log("moylgrove-forms: confirmation for booking $id not sent after $tries attempts; giving up");
+	}
+}
+
+/// Send the confirmation a booking is owed, now, without waiting for anyone to view its page.
+/// The booking's row names its page, and the page's shortcode holds the email template: render the
+/// page content for this booking, and the shortcode sends the usual email. If the shortcode doesn't
+/// run (page gone, or the form isn't in the post content), send a plain note. If rendering breaks,
+/// the confirmation stays owed for the next view of the booking.
+function moylgrove_send_payment_confirmation($id) {
 	global $wpdb;
 	$table = $wpdb->prefix . 'moylgrove_forms';
 	$row   = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
 	$data  = $row ? json_decode($row->text, true) : null;
-	if (!is_array($data)) return;
+	if (!is_array($data) || empty($data['confirm_due'])) return;
+	$GLOBALS['moylgrove_confirmation_tried'] = false;
 	$page = get_page_by_path($row->name, OBJECT, ['page', 'post']);
 	if ($page) {
 		$GLOBALS['moylgrove_render_for'] = ['post' => $page, 'id' => $id, 'key' => moylgrove_clean_key($data['key'] ?? '')];
+		$level = ob_get_level();
 		try {
 			ob_start();
 			apply_filters('the_content', $page->post_content);
-			ob_end_clean();
+		} catch (Throwable $e) {
+			error_log("moylgrove-forms: could not render the page to confirm booking $id: " . $e->getMessage());
+			return;
 		} finally {
+			while (ob_get_level() > $level) ob_end_clean();
 			unset($GLOBALS['moylgrove_render_for']);
 		}
-		$row  = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
-		$data = $row ? json_decode($row->text, true) : null;
-		if (!is_array($data) || empty($data['confirm_due'])) return; // the shortcode sent it
 	}
-	moylgrove_update_booking($id, function (&$d) { unset($d['confirm_due']); });
-	moylgrove_send_payment_received($id, $row, $data, $amount);
+	if ($GLOBALS['moylgrove_confirmation_tried'] || !moylgrove_claim_confirmation($id)) return;
+	moylgrove_confirmation_result($id, moylgrove_send_payment_received($id, $row, $data));
 }
 
 /// A plain "payment received" email: the fallback when the page's email template isn't available.
-function moylgrove_send_payment_received($id, $row, $data, $amount) {
+function moylgrove_send_payment_received($id, $row, $data) {
 	$customer = (isset($data['email']) && is_string($data['email']) && is_email($data['email'])) ? $data['email'] : '';
 	$page  = get_page_by_path($row->name);
 	$title = $page ? html_entity_decode(get_the_title($page)) : $row->name;
@@ -512,16 +554,17 @@ function moylgrove_send_payment_received($id, $row, $data, $amount) {
 	if ($customer === '') {
 		$message = "(The booking has no valid customer email, so this wasn't sent to them.)\n\n";
 	}
-	$message .= "Thank you! We have received your payment of £" . number_format($amount, 2) . " for '$title' (booking $id).\n";
+	$message .= "Thank you! We have received your payment for '$title' (booking $id). Total paid: £" . number_format((float)($data['paid'] ?? 0), 2) . ".\n";
 	if ($link !== '') $message .= "\nYou can see or adjust your booking here: $link\n";
 	$message .= "\nMoylgrove Old School Hall\ninfo@moylgrove.wales\n";
-	wp_mail($customer !== '' ? $customer : 'info@moylgrove.wales', "Payment received: $title", $message,
+	return wp_mail($customer !== '' ? $customer : 'info@moylgrove.wales', "Booking at Moylgrove: payment received", $message,
 		$customer !== '' ? ['Bcc: info@moylgrove.wales'] : []);
 }
 
 add_action('moylgrove_check_payment', 'moylgrove_check_payment');
 function moylgrove_check_payment($id) {
 	moylgrove_reconcile_booking((int)$id, true);
+	moylgrove_send_payment_confirmation((int)$id); // any still owed, e.g. one the mail system refused
 }
 
 /// Is this request really from PayPal? Ask PayPal to check the signature of the raw body.
@@ -606,7 +649,7 @@ function moylgrove_capture_paypal_order(WP_REST_Request $request) {
 		return new WP_Error('not_found', 'Booking not found', ['status' => 404]);
 	}
 
-	$result = moylgrove_settle_order($id, $order_id, false, true);
+	$result = moylgrove_settle_order($id, $order_id, true, true);
 	if ($result === 'credited' || $result === 'already') {
 		return rest_ensure_response(['success' => true]);
 	}

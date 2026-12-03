@@ -1,5 +1,5 @@
 import { test, expect, APIRequestContext } from '@playwright/test';
-import { wp, post, paidForm, bookings, mails, keyOf, pageUrl, mockPayPal, mockOrder, webhook } from '../lib';
+import { wp, post, paidForm, bookings, mails, keyOf, pageUrl, mockPayPal, mockOrder, webhook, mailFails } from '../lib';
 
 // The customer is sent to their bank to verify a card, and comes back some other way (a search
 // engine, another tab): the page that started the payment is gone, so its script never captures it.
@@ -99,7 +99,8 @@ test('capture-order credits an approved order and repeating it does not credit a
     expect(res.status()).toBe(200);
   }
   expect(data().paid).toBe(Number(total).toFixed(2));
-  expect(data().confirm_due).toBe('1'); // the reload sends the confirmation
+  expect(data().confirm_due).toBeUndefined();
+  expect(confirmations()).toHaveLength(1);
 });
 
 test('capture-order for an order not approved yet reports failure and credits nothing', async ({ request }) => {
@@ -381,12 +382,13 @@ test.describe('unfinished payments', () => {
     expect(await view(request, id, key)).toContain('var moylgrovePaymentState = "none"');
   });
 
-  test('polling the status credits an order once approved, and the reload sends the confirmation', async ({ request }) => {
+  test('polling the status credits an order once approved and sends the confirmation at once', async ({ request }) => {
     const { id, key, total } = await newBooking(request);
     const order = await startOrder(request, id, key);
     mockOrder(order, { status: 'APPROVED' });
     expect(await status(request, id, key)).toBe('paid');
     expect(data().paid).toBe(Number(total).toFixed(2));
+    expect(confirmations()).toHaveLength(1);
     await view(request, id, key);
     expect(confirmations()).toHaveLength(1);
   });
@@ -468,5 +470,57 @@ test.describe('changing a booking', () => {
     await startOrder(request, id, key);
     const { text } = await post(request, 'paid', moreSeats, id);
     expect(text).toContain(none);
+  });
+});
+
+test.describe('the confirmation email', () => {
+  async function approvedOrder(request: APIRequestContext) {
+    const b = await newBooking(request);
+    const order = await startOrder(request, b.id, b.key);
+    mockOrder(order, { status: 'APPROVED' });
+    return { ...b, order };
+  }
+
+  test('is sent by capture-order itself, from the page template, with its own subject', async ({ request }) => {
+    const { id, key, total, order } = await approvedOrder(request);
+    await capture(request, id, key, order);
+    const sent = confirmations(); // no page reload
+    expect(sent).toHaveLength(1);
+    expect(sent[0].subject).toBe('Booking at Moylgrove: payment received');
+    expect(sent[0].message).toContain(`paid ${Number(total).toFixed(2)}.`);
+    await view(request, id, key);
+    expect(confirmations()).toHaveLength(1);
+  });
+
+  test('still goes out after the "payment needed" reminder has been sent', async ({ request }) => {
+    const { id, key, order } = await approvedOrder(request);
+    wp('delayed', id);
+    await capture(request, id, key, order);
+    expect(confirmations().map((m) => m.subject)).toEqual(['Booking at Moylgrove: payment needed', 'Booking at Moylgrove: payment received']);
+  });
+
+  test('refused by the mail system stays owed, and cron retries it', async ({ request }) => {
+    const { id, key, order } = await approvedOrder(request);
+    mailFails(true);
+    expect((await (await capture(request, id, key, order)).json()).success).toBe(true);
+    expect(data().confirm_due).toBe('1');
+    expect(data().confirm_tries).toBe('1');
+    mailFails(false);
+    wp('cron', id);
+    expect(confirmations()).toHaveLength(1);
+    expect(data().confirm_due).toBeUndefined();
+    expect(data().confirm_tries).toBeUndefined();
+  });
+
+  test('refused by the mail system is also retried by a view, and given up after five tries', async ({ request }) => {
+    const { id, key, order } = await approvedOrder(request);
+    mailFails(true);
+    await capture(request, id, key, order);
+    await view(request, id, key);
+    expect(data().confirm_tries).toBe('2');
+    wp('setfield', id, 'confirm_tries', '4');
+    await view(request, id, key);
+    expect(data().confirm_due).toBeUndefined();
+    expect(data().confirm_tries).toBe('5');
   });
 });

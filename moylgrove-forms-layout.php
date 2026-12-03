@@ -424,7 +424,8 @@ function moylgrove_send_email(
   $post_link,
   $place_date_time = "Moylgrove Old School Hall",
   $bcc = '',
-  $preamble = '' // e.g. that payment hasn't arrived
+  $preamble = '', // e.g. that payment hasn't arrived
+  $about = '' // end of the subject line; by default it follows the booking's state
 ) {
   $fields = $state['fields'];
   // Only send to a proper address (also keeps newlines out of the mail headers)
@@ -492,12 +493,22 @@ function moylgrove_send_email(
     }
   }
   //echo ("==mail:<pre> " . $message . "</pre>==");
-  $x = wp_mail(
+  // Distinct subjects, so mail apps don't fold the confirmation into the "payment needed" message
+  if ($about === '') {
+    $mode = $state['bookingMode'] ?? 0;
+    $about = $mode == MG_PAY_STATUS ? "payment needed"
+      : ($mode == MG_CANCELLED_STATUS ? "booking cancelled" : "booking confirmed");
+  }
+  $sent = wp_mail(
     $to,
-    "Booking at Moylgrove",
+    "Booking at Moylgrove: $about",
     $message,
     $headers
   );
+  if (!$sent) {
+    error_log("moylgrove-forms: the mail system refused the '$about' email");
+  }
+  return $sent;
 }
 
 function rewrite_longs($template, $state, $fields)
