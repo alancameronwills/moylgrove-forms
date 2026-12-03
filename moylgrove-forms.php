@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Moylgrove Forms
  * Description: Take details of event bookings
- * Version: 1.2.12
+ * Version: 1.2.13
  * Author: Alan Cameron Wills
  * Licence: GPLv2
  */
@@ -13,7 +13,7 @@
 // https://developer.wordpress.org/reference/classes/wpdb/
 
 global $moylgrove_forms_version;
-$moylgrove_forms_version = '1.2.12';
+$moylgrove_forms_version = '1.2.13';
 
 
 	const MG_BOOK_STATUS = 1;
@@ -71,6 +71,11 @@ function moylgrove_register_rest_routes() {
 	register_rest_route('moylgrove/v1', '/create-order', [
 		'methods'             => 'POST',
 		'callback'            => 'moylgrove_create_paypal_order',
+		'permission_callback' => '__return_true',
+	]);
+	register_rest_route('moylgrove/v1', '/payment-status', [
+		'methods'             => 'POST',
+		'callback'            => 'moylgrove_payment_status',
 		'permission_callback' => '__return_true',
 	]);
 	register_rest_route('moylgrove/v1', '/capture-order', [
@@ -142,10 +147,13 @@ function moylgrove_create_paypal_order(WP_REST_Request $request) {
 	if (is_wp_error($token)) return $token;
 
 	$base_url = moylgrove_paypal_base_url();
-	// A double-click (or retry) within ten minutes gets the same order back instead of a second one.
-	// The amount and the number of payments so far are in the key, so a later payment is a new order.
-	$request_id = sprintf('moylgrove-create-%d-%s-%d-%d', $id, number_format($amount_due, 2, '.', ''),
-		count(moylgrove_order_list($data['paid_orders'] ?? '')), floor(time() / 600));
+	// A double-click gets the same order back instead of a second one. `attempt` is a random string
+	// the page makes afresh for each new try (after a cancel, error or decline, or on reload), so
+	// a retry is never handed the old order; without one, ten-minute slots serve. The amount and the
+	// number of payments so far are in the key too, so a later payment is always a new order.
+	$attempt    = substr(preg_replace('/[^a-z0-9]/', '', (string)$request->get_param('attempt')), 0, 20);
+	$request_id = sprintf('moylgrove-create-%d-%s-%d-%s', $id, number_format($amount_due, 2, '.', ''),
+		count(moylgrove_order_list($data['paid_orders'] ?? '')), $attempt !== '' ? $attempt : floor(time() / 600));
 	$response = wp_remote_post("$base_url/v2/checkout/orders", [
 		'headers' => [
 			'Content-Type'      => 'application/json',
@@ -235,6 +243,43 @@ function moylgrove_order_list_string($list) {
 	return implode(',', $out);
 }
 
+/// For this long after an unfinished order was started, the booking page asks the customer to
+/// finish it (or start again) and watches for it; a decline is mentioned for a day.
+const MG_UNFINISHED_SHOWN = HOUR_IN_SECONDS;
+const MG_DECLINE_SHOWN    = DAY_IN_SECONDS;
+
+/// What to tell the customer about paying for this booking, given its data and the result of
+/// moylgrove_reconcile_booking: 'paid' (nothing due), 'held', 'waiting' (a recent order not
+/// finished), 'declined' (the last attempt was) or 'none'.
+function moylgrove_payment_state($data, $result) {
+	if (!is_array($data)) return 'none';
+	if ((float)($data['totalPrice'] ?? 0) - (float)($data['paid'] ?? 0) < 0.005) return 'paid';
+	if ($result === 'held') return 'held';
+	$pending  = moylgrove_order_list($data['pending_orders'] ?? '');
+	$declined = moylgrove_order_list($data['declined_orders'] ?? '');
+	$started  = $pending ? max($pending) : 0;
+	$refused  = $declined ? max($declined) : 0;
+	if ($started && time() - $started < MG_UNFINISHED_SHOWN) return 'waiting';
+	$paid = moylgrove_order_list($data['paid_orders'] ?? '');
+	if ($refused && time() - $refused < MG_DECLINE_SHOWN && $refused >= ($paid ? max($paid) : 0)) return 'declined';
+	return 'none';
+}
+
+/// The booking page polls this while an order is unfinished: settle it if PayPal now allows, and say how things stand.
+function moylgrove_payment_status(WP_REST_Request $request) {
+	global $wpdb;
+	$id    = intval($request->get_param('id'));
+	$table = $wpdb->prefix . 'moylgrove_forms';
+	$row   = $id ? $wpdb->get_row($wpdb->prepare("SELECT text FROM $table WHERE id = %d", $id)) : null;
+	if (!$row || !moylgrove_booking_key_ok(json_decode($row->text, true), moylgrove_clean_key($request->get_param('key')))) {
+		return new WP_Error('not_found', 'Booking not found', ['status' => 404]);
+	}
+	$result = moylgrove_reconcile_booking($id);
+	$row    = $wpdb->get_row($wpdb->prepare("SELECT text FROM $table WHERE id = %d", $id));
+	// A payment credited just now: the page reloads, and that view sends the confirmation
+	return rest_ensure_response(['state' => $result === 'credited' ? 'paid' : moylgrove_payment_state(json_decode($row->text, true), $result)]);
+}
+
 /// How long an order can stay worth checking: PayPal voids unapproved or uncaptured orders after about 3 hours.
 const MG_ORDER_LIFETIME = 4 * HOUR_IN_SECONDS;
 
@@ -289,15 +334,19 @@ function moylgrove_remember_order($id, $order_id) {
 /// an approved order is captured, an already captured one is credited, and either way only once.
 /// $notify: no page view is about to send the confirmation (we're in cron), so email a plain one here.
 /// Returns 'credited', 'already', 'waiting' (not approved yet), 'dead' (voided or expired),
-/// 'held' (capture pending at PayPal), 'wrong_order', 'failed' or 'error'.
-function moylgrove_settle_order($id, $order_id, $notify = false) {
-	return moylgrove_with_payment_lock($id, function () use ($id, $order_id, $notify) {
+/// 'held' (capture pending at PayPal), 'declined' (the card or account was refused), 'wrong_order',
+/// 'failed' or 'error'. A declined order is not captured again unless $retry says the customer's
+/// browser has just reported a fresh approval of it.
+function moylgrove_settle_order($id, $order_id, $notify = false, $retry = false) {
+	$result = moylgrove_with_payment_lock($id, function () use ($id, $order_id, $notify, $retry) {
 		global $wpdb;
 		$table = $wpdb->prefix . 'moylgrove_forms';
 		$row   = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
 		$data  = $row ? json_decode($row->text, true) : null;
 		if (!is_array($data)) return 'error';
 		if (isset(moylgrove_order_list($data['paid_orders'] ?? '')[$order_id])) return 'already';
+		$declined_at = moylgrove_order_list($data['declined_orders'] ?? '')[$order_id] ?? 0;
+		if ($declined_at && !$retry) return 'declined';
 
 		$forget = function ($result) use ($id, $order_id) {
 			moylgrove_update_booking($id, function (&$d) use ($order_id) {
@@ -329,7 +378,8 @@ function moylgrove_settle_order($id, $order_id, $notify = false) {
 				'headers' => [
 					'Content-Type'      => 'application/json',
 					'Authorization'     => "Bearer $token",
-					'PayPal-Request-Id' => "moylgrove-$order_id", // capturing twice is harmless
+					// Capturing twice is harmless; after a decline it's a new request, or PayPal may repeat the old answer
+					'PayPal-Request-Id' => "moylgrove-$order_id" . ($declined_at ? "-$declined_at" : ''),
 				],
 				'body' => '{}',
 			]);
@@ -337,7 +387,18 @@ function moylgrove_settle_order($id, $order_id, $notify = false) {
 			$order = json_decode(wp_remote_retrieve_body($response), true);
 			if (($order['status'] ?? '') !== 'COMPLETED') {
 				error_log("moylgrove-forms: PayPal capture of order $order_id for booking $id failed: " . substr(wp_remote_retrieve_body($response), 0, 1500));
-				return 'failed';
+				if (!in_array('INSTRUMENT_DECLINED', array_column((array)($order['details'] ?? []), 'issue'), true)) return 'failed';
+				// Refused: nothing taken. Stop trying this order, and remember to tell the customer
+				moylgrove_update_booking($id, function (&$d) use ($order_id) {
+					$pending = moylgrove_order_list($d['pending_orders'] ?? '');
+					unset($pending[$order_id]);
+					$d['pending_orders'] = moylgrove_order_list_string($pending);
+					$list = moylgrove_order_list($d['declined_orders'] ?? '');
+					unset($list[$order_id]);
+					$list[$order_id] = time();
+					$d['declined_orders'] = moylgrove_order_list_string(array_slice($list, -5, 5, true));
+				});
+				return 'declined';
 			}
 		} elseif ($status !== 'COMPLETED') {
 			return in_array($status, ['VOIDED'], true) ? $forget('dead') : 'waiting';
@@ -375,18 +436,21 @@ function moylgrove_settle_order($id, $order_id, $notify = false) {
 		if ($notify) moylgrove_send_payment_confirmation($id, $amount);
 		return 'credited';
 	});
+	// One line for every outcome, so a customer's problem can be traced
+	error_log("moylgrove-forms: PayPal settle of order $order_id for booking $id: $result");
+	return $result;
 }
 
-/// Settle every order still pending for the booking. Called when its page is viewed and by cron.
-/// Returns true if a payment was credited.
+/// Settle every order still pending for the booking. Called when its page is viewed, polled, and by cron.
+/// Returns the most telling outcome: 'credited', else 'held', 'waiting', 'declined' or 'none'.
 function moylgrove_reconcile_booking($id, $notify = false) {
 	global $wpdb;
 	$table = $wpdb->prefix . 'moylgrove_forms';
 	$row   = $wpdb->get_row($wpdb->prepare("SELECT text FROM $table WHERE id = %d", $id));
 	$data  = $row ? json_decode($row->text, true) : null;
-	if (!is_array($data) || empty($data['pending_orders'])) return false;
+	if (!is_array($data) || empty($data['pending_orders'])) return 'none';
 
-	$credited = false;
+	$results = [];
 	foreach (moylgrove_order_list($data['pending_orders']) as $order_id => $created) {
 		if (time() - $created > MG_ORDER_LIFETIME) {
 			moylgrove_with_payment_lock($id, function () use ($id, $order_id) {
@@ -398,9 +462,12 @@ function moylgrove_reconcile_booking($id, $notify = false) {
 			});
 			continue;
 		}
-		if (moylgrove_settle_order($id, $order_id, $notify) === 'credited') $credited = true;
+		$results[] = moylgrove_settle_order($id, $order_id, $notify);
 	}
-	return $credited;
+	foreach (['credited', 'held', 'waiting', 'declined'] as $outcome) {
+		if (in_array($outcome, $results, true)) return $outcome;
+	}
+	return 'none';
 }
 
 /// Nobody is looking at the booking's page (we're in cron), so send the confirmation ourselves:
@@ -535,9 +602,12 @@ function moylgrove_capture_paypal_order(WP_REST_Request $request) {
 		return new WP_Error('not_found', 'Booking not found', ['status' => 404]);
 	}
 
-	$result = moylgrove_settle_order($id, $order_id);
+	$result = moylgrove_settle_order($id, $order_id, false, true);
 	if ($result === 'credited' || $result === 'already') {
 		return rest_ensure_response(['success' => true]);
+	}
+	if ($result === 'declined') {
+		return rest_ensure_response(['success' => false, 'declined' => true]);
 	}
 	if ($result === 'held') {
 		return rest_ensure_response(['success' => false, 'held' => true]);
@@ -569,13 +639,17 @@ function moylgrove_send_delayed_email($id) {
 		if ($price > 0 && $paid >= $price) return; // Already paid — skip.
 	}
 
+	$preamble = "IMPORTANT: we have not received your payment, so your booking is not yet confirmed.\n"
+		. "To pay, open your booking here: {$pending['post_link']}\n"
+		. "If PayPal shows that it has taken your money, please don't pay again: contact info@moylgrove.wales.\n\n";
 	moylgrove_send_email(
 		$pending['email_template'],
 		$pending['state'],
 		$pending['post_title'],
 		$pending['post_link'],
 		$pending['place'],
-		$pending['bcc']
+		$pending['bcc'],
+		$preamble
 	);
 }
 

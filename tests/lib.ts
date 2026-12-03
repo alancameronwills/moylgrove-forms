@@ -149,11 +149,11 @@ export async function login(page: Page, role: Role) {
 }
 
 /** The mocked PayPal (see paypal-mock-mu.php): its orders and the calls made to it. */
-export function mockPayPal(): { orders: Record<string, { status: string; custom_id: string; amount: string; capture_status?: string }>; calls: string[]; verifies?: string[] } {
+export function mockPayPal(): { orders: Record<string, { status: string; custom_id: string; amount: string; capture_status?: string; decline?: boolean }>; calls: string[]; verifies?: string[]; captureIds?: string[] } {
   return fs.existsSync(PAYPAL_STATE) ? JSON.parse(fs.readFileSync(PAYPAL_STATE, 'utf8')) : { orders: {}, calls: [] };
 }
 /** Change a mocked order, e.g. {status: 'APPROVED'} as when the customer finishes the bank's verification. */
-export function mockOrder(id: string, change: Partial<{ status: string; custom_id: string; capture_status: string }>) {
+export function mockOrder(id: string, change: Partial<{ status: string; custom_id: string; capture_status: string; decline: boolean }>) {
   const s = mockPayPal();
   Object.assign(s.orders[id], change);
   fs.writeFileSync(PAYPAL_STATE, JSON.stringify(s));

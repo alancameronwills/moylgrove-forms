@@ -134,7 +134,7 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
       $data['key'] = moylgrove_new_booking_key();
     }
     // Internal payment bookkeeping isn't on the form: carry it over
-    foreach (['pending_orders', 'paid_orders', 'confirm_due'] as $internal) {
+    foreach (['pending_orders', 'paid_orders', 'declined_orders', 'confirm_due'] as $internal) {
       if (!empty($previous[$internal])) {
         $data[$internal] = $previous[$internal];
       }
@@ -165,8 +165,9 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
 
   // A payment may have been approved at PayPal (e.g. after the bank's verification step) without
   // this page's script ever hearing of it: settle any order still pending before showing the booking.
+  $reconciled = 'none';
   if (isset($id) && $existing) {
-    moylgrove_reconcile_booking($id);
+    $reconciled = moylgrove_reconcile_booking($id);
   }
 
   //echo "==GET==$name==$id==";
@@ -186,6 +187,7 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
   ob_start();
 
 	$state = currentBookingState($rows[0] ?? null, $seats, $full);
+	$state['payment'] = moylgrove_payment_state($state['fields'], $reconciled);
 	// seatsBooked, paid, price, bookingMode, fields
 
   //echo "==A==";

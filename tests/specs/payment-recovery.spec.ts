@@ -309,3 +309,117 @@ test('the page offers cancel and error messages on the PayPal buttons', async ({
   expect(html).toContain('onCancel');
   expect(html).toContain('onError');
 });
+
+const status = async (request: APIRequestContext, id: number, key: string) =>
+  (await (await request.post('/wp-json/moylgrove/v1/payment-status', { data: { id, key } })).json()).state as string;
+const capture = (request: APIRequestContext, id: number, key: string, orderID: string) =>
+  request.post('/wp-json/moylgrove/v1/capture-order', { data: { id, key, orderID } });
+
+test.describe('declined cards', () => {
+  test('capture-order says it was declined, and the order is not captured again by views or cron', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED', decline: true });
+    expect(await (await capture(request, id, key, order)).json()).toMatchObject({ success: false, declined: true });
+    expect(data().paid).toBe('0.00');
+    expect(data().pending_orders).toBe('');
+    expect(data().declined_orders).toContain(order);
+
+    const html = await view(request, id, key);
+    expect(html).toContain('var moylgrovePaymentState = "declined"');
+    wp('cron', id);
+    await webhook(request, { event_type: 'CHECKOUT.ORDER.APPROVED', resource: { id: order, purchase_units: [{ custom_id: String(id) }] } });
+    expect(mockPayPal().captureIds).toHaveLength(1);
+  });
+
+  test('an approved order declined on a page view is reported on that view', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED', decline: true });
+    expect(await view(request, id, key)).toContain('var moylgrovePaymentState = "declined"');
+  });
+
+  test('a fresh attempt gets a new order, which can succeed', async ({ request }) => {
+    const { id, key, total } = await newBooking(request);
+    const start = async (attempt: string) => (await (await request.post('/wp-json/moylgrove/v1/create-order', { data: { id, key, attempt } })).json()).id as string;
+    const first = await start('aaa');
+    expect(await start('aaa')).toBe(first); // double-click
+    mockOrder(first, { status: 'APPROVED', decline: true });
+    await capture(request, id, key, first);
+    const second = await start('bbb');
+    expect(second).not.toBe(first);
+    mockOrder(second, { status: 'APPROVED' });
+    await capture(request, id, key, second);
+    expect(data().paid).toBe(Number(total).toFixed(2));
+    expect(await status(request, id, key)).toBe('paid');
+  });
+
+  test('the same order approved again by the customer is captured with a new request id', async ({ request }) => {
+    const { id, key, total } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED', decline: true });
+    await capture(request, id, key, order);
+    mockOrder(order, { decline: false });
+    await capture(request, id, key, order);
+    expect(data().paid).toBe(Number(total).toFixed(2));
+    const ids = mockPayPal().captureIds!;
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).not.toBe(ids[0]);
+  });
+});
+
+test.describe('unfinished payments', () => {
+  test('a returning customer is asked to finish, and not once the order is old', async ({ request }) => {
+    const { id, key } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    const html = await view(request, id, key);
+    expect(html).toContain('var moylgrovePaymentState = "waiting"');
+    expect(html).toContain('Start payment again');
+    expect(await status(request, id, key)).toBe('waiting');
+
+    wp('setfield', id, 'pending_orders', `${order}@${Math.floor(Date.now() / 1000) - 2 * 3600}`);
+    expect(await view(request, id, key)).toContain('var moylgrovePaymentState = "none"');
+  });
+
+  test('polling the status credits an order once approved, and the reload sends the confirmation', async ({ request }) => {
+    const { id, key, total } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    mockOrder(order, { status: 'APPROVED' });
+    expect(await status(request, id, key)).toBe('paid');
+    expect(data().paid).toBe(Number(total).toFixed(2));
+    await view(request, id, key);
+    expect(confirmations()).toHaveLength(1);
+  });
+
+  test('the status needs the booking key', async ({ request }) => {
+    const { id } = await newBooking(request);
+    const res = await request.post('/wp-json/moylgrove/v1/payment-status', { data: { id, key: '0123456789abcdef' } });
+    expect(res.status()).toBe(404);
+  });
+
+  test('in the browser, the panel hides the buttons until the customer starts again, and updates when paid', async ({ page, request }) => {
+    const { id, key, total } = await newBooking(request);
+    const order = await startOrder(request, id, key);
+    await page.route(/paypal\.com/, (route) => route.abort()); // the real PayPal script isn't wanted
+    await page.goto(`${pageUrl('paid')}?id=${id}&key=${key}`);
+    await expect(page.locator('#moylgrove-payment-panel')).toContainText('isn\u2019t finished');
+    await expect(page.locator('.moylgrove-paypal-note')).toBeHidden();
+    await page.click('#moylgrove-start-again');
+    await expect(page.locator('#moylgrove-payment-panel')).toBeHidden();
+    await expect(page.locator('.moylgrove-paypal-note')).toBeVisible();
+
+    await page.reload();
+    mockOrder(order, { status: 'APPROVED' });
+    await expect.poll(() => data().paid, { timeout: 40000 }).toBe(Number(total).toFixed(2));
+    await expect(page.locator('#moylgrove-payment-panel')).toHaveCount(0, { timeout: 20000 });
+  });
+});
+
+test('the reminder email says payment has not arrived', async ({ request }) => {
+  const { id } = await newBooking(request);
+  wp('delayed', id);
+  const sent = confirmations();
+  expect(sent).toHaveLength(1);
+  expect(sent[0].message).toContain('we have not received your payment');
+  expect(sent[0].message).toContain(`id=${id}&key=`);
+});

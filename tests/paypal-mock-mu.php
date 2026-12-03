@@ -54,6 +54,10 @@ add_filter('pre_http_request', function ($pre, $args, $url) {
     });
     return $reply(['id' => $id, 'status' => 'CREATED'], 201);
   }
+  if (substr($path, -8) === '/capture') {
+    $rid = $args['headers']['PayPal-Request-Id'] ?? '';
+    mg_mock_state(function ($s) use ($rid) { $s['captureIds'][] = $rid; return $s; });
+  }
   if (preg_match('#^/v2/checkout/orders/([A-Za-z0-9]+)(/capture)?$#', $path, $m)) {
     $id = $m[1];
     $result = null;
@@ -61,6 +65,9 @@ add_filter('pre_http_request', function ($pre, $args, $url) {
       $o = $s['orders'][$id] ?? null;
       if (!$o) { $result = [['name' => 'RESOURCE_NOT_FOUND'], 404]; return $s; }
       if (!empty($m[2])) {
+        if ($o['status'] === 'APPROVED' && !empty($o['decline'])) {
+          $result = [['name' => 'UNPROCESSABLE_ENTITY', 'details' => [['issue' => 'INSTRUMENT_DECLINED']]], 422]; return $s;
+        }
         if ($o['status'] === 'APPROVED') { $o['status'] = 'COMPLETED'; $s['orders'][$id] = $o; }
         else { $result = [['name' => 'ORDER_NOT_APPROVED_OR_ALREADY_CAPTURED'], 422]; return $s; }
       }

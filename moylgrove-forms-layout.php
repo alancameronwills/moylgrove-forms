@@ -423,7 +423,8 @@ function moylgrove_send_email(
   $post_title,
   $post_link,
   $place_date_time = "Moylgrove Old School Hall",
-  $bcc = ''
+  $bcc = '',
+  $preamble = '' // e.g. that payment hasn't arrived
 ) {
   $fields = $state['fields'];
   // Only send to a proper address (also keeps newlines out of the mail headers)
@@ -478,6 +479,7 @@ function moylgrove_send_email(
       $message
     );
   }
+  $message = $preamble . $message;
   $headers = ["From: Moylgrove <info@moylgrove.wales>"];
   if ($to === $customer) {
     $headers[] = "Bcc: info@moylgrove.wales";
@@ -993,6 +995,62 @@ function setMenu() {
 				window.scrollBy(0,-80);
 
 				<?php if ($state['bookingMode'] == MG_PAY_STATUS && !empty($prices)): ?>
+				// A new string for each new try at paying (see create-order)
+				var moylgroveNewAttempt = function() { return Math.random().toString(36).slice(2, 12); };
+				var moylgroveAttempt = moylgroveNewAttempt();
+				var moylgroveBookingUrl = function() {
+					return location.pathname + '?id=' + window.id + (window.key ? '&key=' + window.key : '') + '&_t=' + Date.now() + '#form';
+				};
+				var moylgrovePaymentState = <?= json_encode((string)($state['payment'] ?? '')) ?>;
+				var container = jQuery('#paypal-button-container');
+				var panel = function(html) {
+					var p = jQuery('<div id="moylgrove-payment-panel" style="background:#ffd27f;color:#000;border:2px solid #c60;padding:10px;margin:8px 0;font-size:1rem"></div>').html(html);
+					container.before(p);
+					return p;
+				};
+				var warning = jQuery('<p class="moylgrove-paypal-note" style="font-weight:bold;font-size:1rem">Paying by card? Your bank may open its app to check it\u2019s you. Afterwards, switch back to your browser and to the PayPal window to finish. Please don\u2019t search for this page again.</p>');
+				container.before(warning);
+				if (moylgrovePaymentState === 'waiting') {
+					var unfinished = panel('<p><b>Your payment isn\u2019t finished.</b> If your bank has just checked your identity, open your browser\u2019s tabs and return to the PayPal window to finish paying. This page will update by itself when the payment arrives.</p>'
+						+ '<p>If you can\u2019t find that window, you can start again. Don\u2019t do this if your bank or PayPal shows that the money has been taken: email info@moylgrove.wales instead.</p>'
+						+ '<button type="button" id="moylgrove-start-again">Start payment again</button>');
+					container.hide();
+					warning.hide();
+					var polls = 0, polling = false, timer;
+					var poll = function() {
+						if (polling) return;
+						polling = true;
+						fetch(<?= json_encode(rest_url('moylgrove/v1/payment-status')) ?>, {
+							method: 'POST',
+							headers: {'Content-Type': 'application/json'},
+							body: JSON.stringify({id: window.id, key: window.key})
+						}).then(function(r) { return r.json(); }).then(function(status) {
+							if (status.state === 'paid' || status.state === 'declined') {
+								clearInterval(timer);
+								location.replace(moylgroveBookingUrl());
+							} else if (status.state === 'held') {
+								clearInterval(timer);
+								unfinished.html('<p>PayPal has accepted your payment but is holding it for a short check. Please do not pay again: we will register it and email you when PayPal releases it.</p>');
+							}
+						}).catch(function() {}).then(function() { polling = false; });
+					};
+					// Every 8 seconds for 10 minutes, and as soon as they come back to this tab
+					timer = setInterval(function() { if (++polls > 75) clearInterval(timer); else if (!document.hidden) poll(); }, 8000);
+					document.addEventListener('visibilitychange', function() { if (!document.hidden && unfinished.is(':visible')) poll(); });
+					jQuery('#moylgrove-start-again').on('click', function() {
+						clearInterval(timer);
+						unfinished.hide();
+						container.show();
+						warning.show();
+					});
+					unfinished[0].scrollIntoView({block: 'center'});
+				} else if (moylgrovePaymentState === 'held') {
+					panel('<p>PayPal has accepted your payment but is holding it for a short check. Please do not pay again: we will register it and email you when PayPal releases it.</p>')[0].scrollIntoView({block: 'center'});
+					container.hide();
+					warning.hide();
+				} else if (moylgrovePaymentState === 'declined') {
+					panel('<p><b>Your last payment was declined, and nothing was taken.</b> Please try again, perhaps with a different card. Your bank may be able to tell you why.</p>')[0].scrollIntoView({block: 'center'});
+				}
 				if (typeof paypal !== 'undefined') {
 					var moylgrovePayPalMessage = function(text) {
 						jQuery('#moylgrove-paypal-msg').remove();
@@ -1003,16 +1061,18 @@ function setMenu() {
 							return fetch(<?= json_encode(rest_url('moylgrove/v1/create-order')) ?>, {
 								method: 'POST',
 								headers: {'Content-Type': 'application/json'},
-								body: JSON.stringify({id: window.id, key: window.key})
+								body: JSON.stringify({id: window.id, key: window.key, attempt: moylgroveAttempt})
 							}).then(r => r.json()).then(function(data) {
 								if (!data || !data.id) throw new Error('no order');
 								return data.id;
 							});
 						},
 						onCancel: function() {
+							moylgroveAttempt = moylgroveNewAttempt();
 							moylgrovePayPalMessage('Your payment was cancelled and nothing has been taken. You can try again when you are ready.');
 						},
 						onError: function() {
+							moylgroveAttempt = moylgroveNewAttempt();
 							moylgrovePayPalMessage('Sorry, something went wrong with PayPal. If PayPal says it has taken your payment, please do not pay again: reload this page in a few minutes and we will register it (you will get an email). Otherwise you can try again, or contact info@moylgrove.wales.');
 						},
 						onApprove: function(data) {
@@ -1024,6 +1084,11 @@ function setMenu() {
 								headers: {'Content-Type': 'application/json'},
 								body: JSON.stringify({orderID: data.orderID, id: bookingId, key: window.key})
 							}).then(function(r) { return r.json(); }).then(function(result) {
+									if (result && result.declined) {
+										// The reloaded page says it was declined, and offers fresh buttons
+										location.replace(moylgroveBookingUrl());
+										return;
+									}
 									if (result && result.held) {
 										document.querySelector('#paypal-button-container').innerHTML =
 											'<p style="font-size:1rem">PayPal has accepted your payment but is holding it for a short check. Please do not pay again: we will register it and email you when PayPal releases it.</p>';
@@ -1042,7 +1107,6 @@ function setMenu() {
 							});
 						}
 					}).render('#paypal-button-container');
-					jQuery('#paypal-button-container').after('<p class="moylgrove-paypal-note" style="font-size:0.85rem">If your bank asks you to verify your card, complete that, then come back to this page (or reload it later). We will register your payment automatically and email you.</p>');
 				}
 				<?php endif; ?>
 			  });

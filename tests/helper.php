@@ -149,6 +149,12 @@ switch ($cmd) {
     out(true);
     break;
 
+  case 'delayed':
+    // The delayed "awaiting payment" email for booking <id>
+    moylgrove_send_delayed_email((int) $argv[2]);
+    out(true);
+    break;
+
   case 'cronscheduled':
     out((bool) wp_next_scheduled('moylgrove_check_payment', [(int) $argv[2]]));
     break;
