@@ -524,3 +524,18 @@ test.describe('the confirmation email', () => {
     expect(data().confirm_tries).toBe('5');
   });
 });
+
+// TEMPORARY, with moylgrove-forms-webhook-log.php
+test('what arrives at the webhook is logged, accepted or refused', async ({ request }) => {
+  wp('webhooklogclear');
+  const { id, key } = await newBooking(request);
+  const order = await startOrder(request, id, key);
+  mockOrder(order, { status: 'APPROVED' });
+  const event = { event_type: 'CHECKOUT.ORDER.APPROVED', resource: { id: order, purchase_units: [{ custom_id: String(id) }] } };
+  await webhook(request, event, 'bad');
+  await webhook(request, event);
+  const log = wp('webhooklog') as { type: string; order: string; booking: string; outcome: string }[];
+  expect(log).toHaveLength(2);
+  expect(log[0]).toMatchObject({ type: 'CHECKOUT.ORDER.APPROVED', order, booking: String(id), outcome: 'OK: verified, order credited' });
+  expect(log[1].outcome).toContain('REFUSED: PayPal did not confirm');
+});

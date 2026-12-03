@@ -43,6 +43,7 @@ function clear_rows()
   wp_cache_flush();
   @unlink($mailLog);
   @unlink($GLOBALS['paypalState']);
+  delete_option('moylgrove_webhook_log');
   @unlink(__DIR__ . '/.mail-fail');
   wp_clear_scheduled_hook('moylgrove_check_payment');
 }
@@ -155,6 +156,15 @@ switch ($cmd) {
     // The delayed "awaiting payment" email for booking <id>
     moylgrove_send_delayed_email((int) $argv[2]);
     out(true);
+    break;
+
+  case 'webhooklogclear':
+    delete_option('moylgrove_webhook_log');
+    out(true);
+    break;
+
+  case 'webhooklog':
+    out(get_option('moylgrove_webhook_log', []));
     break;
 
   case 'cronscheduled':

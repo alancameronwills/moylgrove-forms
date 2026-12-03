@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Moylgrove Forms
  * Description: Take details of event bookings
- * Version: 1.2.15
+ * Version: 1.2.16
  * Author: Alan Cameron Wills
  * Licence: GPLv2
  */
@@ -13,7 +13,7 @@
 // https://developer.wordpress.org/reference/classes/wpdb/
 
 global $moylgrove_forms_version;
-$moylgrove_forms_version = '1.2.15';
+$moylgrove_forms_version = '1.2.16';
 
 
 	const MG_BOOK_STATUS = 1;
@@ -707,6 +707,7 @@ include_once($mgfdir . 'moylgrove-forms-table.php');
 include_once($mgfdir . 'moylgrove-forms-layout.php');
 include_once($mgfdir . 'moylgrove-forms-custom-form.php');
 include_once($mgfdir . 'moylgrove-forms-standard-form.php');
+include_once($mgfdir . 'moylgrove-forms-webhook-log.php'); // temporary
 if(is_admin()){
 	include_once($mgfdir . 'moylgrove-forms-admin.php');
 }
