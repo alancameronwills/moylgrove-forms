@@ -308,8 +308,10 @@ test.describe('PayPal webhook', () => {
 test('the page offers cancel and error messages on the PayPal buttons', async ({ request }) => {
   const { id, key } = await newBooking(request);
   const html = await view(request, id, key);
-  expect(html).toContain('onCancel');
-  expect(html).toContain('onError');
+  const src = html.match(/src=["']([^"']*assets\/payment\.js[^"']*)["']/)![1].replace(/&#0?38;|&amp;/g, '&');
+  const js = await (await request.get(src)).text();
+  expect(js).toContain('onCancel');
+  expect(js).toContain('onError');
 });
 
 const status = async (request: APIRequestContext, id: number, key: string) =>
@@ -328,7 +330,7 @@ test.describe('declined cards', () => {
     expect(data().declined_orders).toContain(order);
 
     const html = await view(request, id, key);
-    expect(html).toContain('var moylgrovePaymentState = "declined"');
+    expect(html).toContain('"state":"declined"');
     wp('cron', id);
     await webhook(request, { event_type: 'CHECKOUT.ORDER.APPROVED', resource: { id: order, purchase_units: [{ custom_id: String(id) }] } });
     expect(mockPayPal().captureIds).toHaveLength(1);
@@ -338,7 +340,7 @@ test.describe('declined cards', () => {
     const { id, key } = await newBooking(request);
     const order = await startOrder(request, id, key);
     mockOrder(order, { status: 'APPROVED', decline: true });
-    expect(await view(request, id, key)).toContain('var moylgrovePaymentState = "declined"');
+    expect(await view(request, id, key)).toContain('"state":"declined"');
   });
 
   test('a fresh attempt gets a new order, which can succeed', async ({ request }) => {
@@ -375,12 +377,13 @@ test.describe('unfinished payments', () => {
     const { id, key } = await newBooking(request);
     const order = await startOrder(request, id, key);
     const html = await view(request, id, key);
-    expect(html).toContain('var moylgrovePaymentState = "waiting"');
-    expect(html).toContain('Start payment again');
+    expect(html).toContain('"state":"waiting"');
+    const src = html.match(/src=["']([^"']*assets\/payment\.js[^"']*)["']/)![1].replace(/&#0?38;|&amp;/g, '&');
+    expect(await (await request.get(src)).text()).toContain('Start payment again');
     expect(await status(request, id, key)).toBe('waiting');
 
     wp('setfield', id, 'pending_orders', `${order}@${Math.floor(Date.now() / 1000) - 2 * 3600}`);
-    expect(await view(request, id, key)).toContain('var moylgrovePaymentState = "none"');
+    expect(await view(request, id, key)).toContain('"state":"none"');
   });
 
   test('polling the status credits an order once approved and sends the confirmation at once', async ({ request }) => {
@@ -428,7 +431,7 @@ test('the reminder email says payment has not arrived', async ({ request }) => {
 });
 
 test.describe('changing a booking', () => {
-  const none = 'var moylgrovePaymentState = "none"';
+  const none = '"state":"none"';
   const moreSeats = paidForm({ kids: '2', 'main#4': 'veggie' });
   async function paidAfterTwoTries(request: APIRequestContext) {
     const b = await newBooking(request);
@@ -557,7 +560,7 @@ test.describe('a declined order that goes through after all', () => {
     const html = await view(request, id, key);
     expect(data().paid).toBe(paid(total));
     expect(data().declined_orders).toBe('');
-    expect(html).not.toContain('var moylgrovePaymentState = "declined"');
+    expect(html).not.toContain('"state":"declined"');
   });
 
   test('is credited by the capture-completed webhook', async ({ request }) => {

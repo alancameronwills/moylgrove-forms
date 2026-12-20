@@ -44,7 +44,8 @@ add_filter('pre_http_request', function ($pre, $args, $url) {
     $req = json_decode($args['body'], true);
     $rid = $args['headers']['PayPal-Request-Id'] ?? null;
     $id = null;
-    mg_mock_state(function ($s) use ($req, $rid, &$id) {
+    mg_mock_state(function ($s) use ($req, $rid, &$id, $args) {
+      $s['creates'][] = $args['body'];
       if ($rid && isset($s['reqs'][$rid])) { $id = $s['reqs'][$rid]; return $s; } // same request id: same order
       $id = 'MGORD' . (++$s['seq']);
       if ($rid) $s['reqs'][$rid] = $id;

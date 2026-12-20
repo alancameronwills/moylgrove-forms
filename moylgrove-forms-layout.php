@@ -801,7 +801,7 @@ function formHeaderStyles($id, $state, $prices, $name)
 		$pp_mode      = get_option('moylgrove_paypal_mode', 'sandbox');
 		$pp_client_id = get_option("moylgrove_paypal_client_id_$pp_mode", '');
 		if ($pp_client_id) {
-			$sdk_url = 'https://www.paypal.com/sdk/js?client-id=' . esc_attr($pp_client_id) . '&currency=GBP';
+			$sdk_url = 'https://www.paypal.com/sdk/js?client-id=' . esc_attr($pp_client_id) . '&currency=GBP&components=buttons&intent=capture&enable-funding=card&disable-funding=credit,paylater';
 			echo "<script src='" . esc_url($sdk_url) . "'></script>\n";
 		}
 	}
@@ -1005,124 +1005,19 @@ function setMenu() {
 				recalculate();
 				window.scrollBy(0,-80);
 
-				<?php if ($state['bookingMode'] == MG_PAY_STATUS && !empty($prices)): ?>
-				// A new string for each new try at paying (see create-order)
-				var moylgroveNewAttempt = function() { return Math.random().toString(36).slice(2, 12); };
-				var moylgroveAttempt = moylgroveNewAttempt();
-				var moylgroveBookingUrl = function() {
-					return location.pathname + '?id=' + window.id + (window.key ? '&key=' + window.key : '') + '&_t=' + Date.now() + '#form';
-				};
-				var moylgrovePaymentState = <?= json_encode((string)($state['payment'] ?? '')) ?>;
-				var container = jQuery('#paypal-button-container');
-				var panel = function(html) {
-					var p = jQuery('<div id="moylgrove-payment-panel" style="background:#ffd27f;color:#000;border:2px solid #c60;padding:10px;margin:8px 0;font-size:1rem"></div>').html(html);
-					container.before(p);
-					return p;
-				};
-				var warning = jQuery('<p class="moylgrove-paypal-note" style="font-weight:bold;font-size:1rem">Paying by card? Your bank might use its app to check it\u2019s you. Afterwards, switch back to this window and wait a few seconds for the transaction to go through.</p>');
-				container.before(warning);
-				if (moylgrovePaymentState === 'waiting') {
-					var unfinished = panel('<p><b>Your payment isn\u2019t finished.</b> Open your browser\u2019s tabs and return to the PayPal window to finish paying.</p>'
-						+ '<p>If you can\u2019t find that window, you can start again:</p>'
-						+ '<button type="button" id="moylgrove-start-again">Start payment again</button>');
-					container.hide();
-					warning.hide();
-					var polls = 0, polling = false, timer;
-					var poll = function() {
-						if (polling) return;
-						polling = true;
-						fetch(<?= json_encode(rest_url('moylgrove/v1/payment-status')) ?>, {
-							method: 'POST',
-							headers: {'Content-Type': 'application/json'},
-							body: JSON.stringify({id: window.id, key: window.key})
-						}).then(function(r) { return r.json(); }).then(function(status) {
-							if (status.state === 'paid' || status.state === 'declined') {
-								clearInterval(timer);
-								location.replace(moylgroveBookingUrl());
-							} else if (status.state === 'held') {
-								clearInterval(timer);
-								unfinished.html('<p>PayPal has accepted your payment but is holding it for a short check. Please do not pay again: we will register it and email you when PayPal releases it.</p>');
-							}
-						}).catch(function() {}).then(function() { polling = false; });
-					};
-					// Every 8 seconds for 10 minutes, and as soon as they come back to this tab
-					timer = setInterval(function() { if (++polls > 75) clearInterval(timer); else if (!document.hidden) poll(); }, 8000);
-					document.addEventListener('visibilitychange', function() { if (!document.hidden && unfinished.is(':visible')) poll(); });
-					jQuery('#moylgrove-start-again').on('click', function() {
-						clearInterval(timer);
-						unfinished.hide();
-						container.show();
-						warning.show();
-					});
-					unfinished[0].scrollIntoView({block: 'center'});
-				} else if (moylgrovePaymentState === 'held') {
-					panel('<p>PayPal has accepted your payment but is holding it for a short check. Please do not pay again: we will register it and email you when PayPal releases it.</p>')[0].scrollIntoView({block: 'center'});
-					container.hide();
-					warning.hide();
-				} else if (moylgrovePaymentState === 'declined') {
-					panel('<p><b>Your last payment was declined, and nothing was taken.</b> Please try again, perhaps with a different card. Your bank may be able to tell you why.</p>')[0].scrollIntoView({block: 'center'});
-				}
-				if (typeof paypal !== 'undefined') {
-					var moylgrovePayPalMessage = function(text) {
-						jQuery('#moylgrove-paypal-msg').remove();
-						jQuery('#paypal-button-container').after(jQuery('<p id="moylgrove-paypal-msg" style="font-size:1rem"></p>').text(text));
-					};
-					paypal.Buttons({
-						createOrder: function() {
-							return fetch(<?= json_encode(rest_url('moylgrove/v1/create-order')) ?>, {
-								method: 'POST',
-								headers: {'Content-Type': 'application/json'},
-								body: JSON.stringify({id: window.id, key: window.key, attempt: moylgroveAttempt})
-							}).then(r => r.json()).then(function(data) {
-								if (!data || !data.id) throw new Error('no order');
-								return data.id;
-							});
-						},
-						onCancel: function() {
-							moylgroveAttempt = moylgroveNewAttempt();
-							moylgrovePayPalMessage('Your payment was cancelled and nothing has been taken. You can try again when you are ready.');
-						},
-						onError: function() {
-							moylgroveAttempt = moylgroveNewAttempt();
-							moylgrovePayPalMessage('Sorry, something went wrong with PayPal. Don\u2019t pay again: reload this page in a few minutes.');
-						},
-						onApprove: function(data) {
-							document.querySelector('#paypal-button-container').innerHTML = '<p style="font-size:1rem">Processing payment\u2026</p>';
-							var bookingId = window.id;
-							var keyParam = window.key ? '&key=' + window.key : '';
-							return fetch(<?= json_encode(rest_url('moylgrove/v1/capture-order')) ?>, {
-								method: 'POST',
-								headers: {'Content-Type': 'application/json'},
-								body: JSON.stringify({orderID: data.orderID, id: bookingId, key: window.key})
-							}).then(function(r) { return r.json(); }).then(function(result) {
-									if (result && result.declined) {
-										// The reloaded page says it was declined, and offers fresh buttons
-										location.replace(moylgroveBookingUrl());
-										return;
-									}
-									if (result && result.held) {
-										document.querySelector('#paypal-button-container').innerHTML =
-											'<p style="font-size:1rem">PayPal has accepted your payment but is holding it for a short check. Please do not pay again: we will register it and email you when PayPal releases it.</p>';
-										return;
-									}
-									if (!result || !result.success) {
-										throw new Error('not credited');
-									}
-								// Use a timestamp so the browser always issues a fresh GET
-								// even if the URL is unchanged (same ?id= param).
-								location.replace(location.pathname + '?id=' + bookingId + keyParam + '&_t=' + Date.now() + '#form');
-							}).catch(function() {
-								document.querySelector('#paypal-button-container').innerHTML =
-									'<p style="font-size:1rem">We could not confirm your payment on this page. If PayPal has taken the money, please do not pay again: ' +
-										'<a href="' + location.pathname + '?id=' + bookingId + keyParam + '">reload this page</a>, or email info@moylgrove.wales quoting booking ' + bookingId + '.</p>';
-							});
-						}
-					}).render('#paypal-button-container');
-				}
-				<?php endif; ?>
 			  });
 			
 	</script>
+	<?php if ($state['bookingMode'] == MG_PAY_STATUS && !empty($prices)): ?>
+	<script>window.moylgrovePay = <?= wp_json_encode([
+					'createUrl'  => rest_url('moylgrove/v1/create-order'),
+					'captureUrl' => rest_url('moylgrove/v1/capture-order'),
+					'statusUrl'  => rest_url('moylgrove/v1/payment-status'),
+					'eventUrl'   => rest_url('moylgrove/v1/payment-event'),
+					'state'      => (string)($state['payment'] ?? ''),
+				], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;</script>
+	<script src="<?= esc_url(plugins_url('assets/payment.js', __FILE__) . '?ver=' . filemtime(plugin_dir_path(__FILE__) . 'assets/payment.js')) ?>"></script>
+	<?php endif; ?>
 	<?php 
 	
 	if (isset($id)) {

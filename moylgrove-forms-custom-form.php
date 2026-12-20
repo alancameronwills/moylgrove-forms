@@ -134,7 +134,7 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
       $data['key'] = moylgrove_new_booking_key();
     }
     // Internal payment bookkeeping isn't on the form: carry it over
-    foreach (['pending_orders', 'paid_orders', 'declined_orders', 'confirm_due', 'confirm_tries'] as $internal) {
+    foreach (['pending_orders', 'paid_orders', 'order_browsers', 'declined_orders', 'confirm_due', 'confirm_tries'] as $internal) {
       if (!empty($previous[$internal])) {
         $data[$internal] = $previous[$internal];
       }
