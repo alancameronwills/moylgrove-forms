@@ -131,3 +131,10 @@ function moylgrove_payment_log_page() {
 	wp_nonce_field('moylgrove_clear_payment_log');
 	echo '<p><button class="button" name="moylgrove_clear_payment_log" value="1">Clear the log</button></p></form></div>';
 }
+
+// WordPress hands us the mail system's own error when it can't send (wp_mail only says false)
+add_action('wp_mail_failed', function ($error) {
+	if (!is_wp_error($error)) return;
+	$to = (array)($error->get_error_data()['to'] ?? []);
+	error_log('moylgrove-forms: wp_mail failed: ' . $error->get_error_message() . ($to ? ' (to ' . implode(', ', array_map('strval', $to)) . ')' : ''));
+});

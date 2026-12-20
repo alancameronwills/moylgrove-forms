@@ -218,6 +218,7 @@ function moylgrove_form_shortcode($attributes = [], $content = null)
         // a refresh, a second tab or the server's own sending can't send it twice.
         unset($state['fields']['confirm_due']);
         $GLOBALS['moylgrove_confirmation_tried'] = true;
+        error_log("moylgrove-forms: confirmation for booking $id claimed by the page's shortcode; sending with the page's email template");
         $sent = moylgrove_send_email(
           $email_template,
           $state,

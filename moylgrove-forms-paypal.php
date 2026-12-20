@@ -550,9 +550,13 @@ function moylgrove_send_payment_confirmation($id) {
 	$table = $wpdb->prefix . 'moylgrove_forms';
 	$row   = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table WHERE id = %d", $id));
 	$data  = $row ? json_decode($row->text, true) : null;
-	if (!is_array($data) || empty($data['confirm_due'])) return;
+	if (!is_array($data) || empty($data['confirm_due'])) {
+		error_log("moylgrove-forms: confirmation for booking $id: nothing owed (already sent, or not due)");
+		return;
+	}
 	$GLOBALS['moylgrove_confirmation_tried'] = false;
 	$page = get_page_by_path($row->name, OBJECT, ['page', 'post']);
+	error_log("moylgrove-forms: confirmation for booking $id: " . ($page ? "rendering page '{$row->name}' to send it" : "no page '{$row->name}' found, will send the plain note"));
 	if ($page) {
 		$GLOBALS['moylgrove_render_for'] = ['post' => $page, 'id' => $id, 'key' => moylgrove_clean_key($data['key'] ?? '')];
 		$level = ob_get_level();
@@ -567,7 +571,15 @@ function moylgrove_send_payment_confirmation($id) {
 			unset($GLOBALS['moylgrove_render_for']);
 		}
 	}
-	if ($GLOBALS['moylgrove_confirmation_tried'] || !moylgrove_claim_confirmation($id)) return;
+	if ($GLOBALS['moylgrove_confirmation_tried']) {
+		error_log("moylgrove-forms: confirmation for booking $id: the page's own shortcode handled it");
+		return;
+	}
+	if (!moylgrove_claim_confirmation($id)) {
+		error_log("moylgrove-forms: confirmation for booking $id: the page's shortcode did not run, and someone else has already taken the confirmation");
+		return;
+	}
+	error_log("moylgrove-forms: confirmation for booking $id: the page's shortcode did not send it; sending the plain note");
 	moylgrove_confirmation_result($id, moylgrove_send_payment_received($id, $row, $data));
 }
 
@@ -584,8 +596,10 @@ function moylgrove_send_payment_received($id, $row, $data) {
 	$message .= "Thank you! We have received your payment for '$title' (booking $id). Total paid: £" . number_format((float)($data['paid'] ?? 0), 2) . ".\n";
 	if ($link !== '') $message .= "\nYou can see or adjust your booking here: $link\n";
 	$message .= "\nMoylgrove Old School Hall\ninfo@moylgrove.wales\n";
-	return wp_mail($customer !== '' ? $customer : 'info@moylgrove.wales', "Booking at Moylgrove: payment received", $message,
-		$customer !== '' ? ['Bcc: info@moylgrove.wales'] : []);
+	$to   = $customer !== '' ? $customer : 'info@moylgrove.wales';
+	$sent = wp_mail($to, "Booking at Moylgrove: payment received", $message, $customer !== '' ? ['Bcc: info@moylgrove.wales'] : []);
+	error_log("moylgrove-forms: plain 'payment received' note for booking $id to $to: " . ($sent ? 'handed to the mail system' : 'REFUSED by the mail system'));
+	return $sent;
 }
 
 add_action('moylgrove_check_payment', 'moylgrove_check_payment');

@@ -75,7 +75,7 @@ jQuery(function () {
 		container.hide();
 		warning.hide();
 	} else if (cfg.state === 'declined') {
-		panel('<p><b>Your last payment was declined, and nothing was taken.</b> Please try again, perhaps with a different card. Your bank may be able to tell you why.</p>')[0].scrollIntoView({block: 'center'});
+		panel('<p><b>Your last payment was declined, and nothing was taken.</b> Please try again, perhaps with a different card. If your bank sent you a code by text or app, check you entered it exactly. Your bank may be able to tell you why.</p>')[0].scrollIntoView({block: 'center'});
 	}
 
 	if (typeof paypal === 'undefined') {

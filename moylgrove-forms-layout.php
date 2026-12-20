@@ -506,7 +506,9 @@ function moylgrove_send_email(
     $headers
   );
   if (!$sent) {
-    error_log("moylgrove-forms: the mail system refused the '$about' email");
+    error_log("moylgrove-forms: the mail system refused the '$about' email to $to");
+  } else {
+    error_log("moylgrove-forms: '$about' email to $to handed to the mail system" . ($summary ? ' (no email template: summary)' : ''));
   }
   return $sent;
 }
