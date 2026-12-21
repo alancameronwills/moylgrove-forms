@@ -85,9 +85,9 @@ function moylgrove_send_delayed_email($id) {
 		if ($price > 0 && $paid >= $price) return; // Already paid — skip.
 	}
 
-	$preamble = "IMPORTANT: we have not received your payment, so your booking is not yet confirmed.\n"
-		. "To pay, open your booking here: {$pending['post_link']}\n"
-		. "If PayPal shows that it has taken your money, please don't pay again: contact info@moylgrove.wales.\n\n";
+	$preamble = "We've got your booking. \n"
+		. "To pay online, open your booking here: {$pending['post_link']}\n"
+		. "If it doesn't work, contact info@moylgrove.wales.\n\n";
 	moylgrove_send_email(
 		$pending['email_template'],
 		$pending['state'],

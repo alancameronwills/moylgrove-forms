@@ -421,12 +421,12 @@ test.describe('unfinished payments', () => {
   });
 });
 
-test('the reminder email says payment has not arrived', async ({ request }) => {
+test('the reminder email says how to pay online', async ({ request }) => {
   const { id } = await newBooking(request);
   wp('delayed', id);
   const sent = confirmations();
   expect(sent).toHaveLength(1);
-  expect(sent[0].message).toContain('we have not received your payment');
+  expect(sent[0].message).toContain('To pay online, open your booking here');
   expect(sent[0].message).toContain(`id=${id}&key=`);
 });
 
